@@ -6,7 +6,7 @@ export interface PortraitField {
   aspect: number;
   /** High-contrast luminance (0..1) sculpted for pure typography portrait rendering */
   luminance: Float32Array;
-  /** Sobel sketch contour edge strength (0..1) for crisp eyes, smile, hand, necklace */
+  /** Sobel sketch contour edge strength (0..1) for crisp eyes, smile, nose pin, hand, hair */
   edges: Float32Array;
   /** Smooth 2.5D relief depth map (0..1) */
   depth: Float32Array;
@@ -63,12 +63,12 @@ export async function analyzePortrait(): Promise<PortraitField> {
     sourceCanvas.height = H;
     const sctx = sourceCanvas.getContext('2d', { willReadFrequently: true })!;
 
-    // Cleanly crop away the tiny blue chain stickers in bottom-right corner while preserving
-    // Palak's full face, natural smile, eyes, right hand, hair, circular pendant necklace, and top.
-    const cropX = img.naturalWidth * 0.0;
-    const cropY = img.naturalHeight * 0.015;
-    const cropW = img.naturalWidth * 0.90;
-    const cropH = img.naturalHeight * 0.875;
+    // Frame the full portrait width (no stickers on this photo) while gently trimming only the
+    // very bottom edge (720x1281 -> 720x1140) to match 540x855 cleanly and preserve all hair & face.
+    const cropX = 0;
+    const cropY = 0;
+    const cropW = img.naturalWidth;
+    const cropH = img.naturalHeight * 0.89;
 
     const srcAspect = cropW / cropH;
     const dstAspect = W / H;
@@ -78,10 +78,10 @@ export async function analyzePortrait(): Promise<PortraitField> {
     let dh = H;
     if (srcAspect > dstAspect) {
       dw = H * srcAspect;
-      dx = (W - dw) * 0.42;
+      dx = (W - dw) * 0.5;
     } else {
       dh = W / srcAspect;
-      dy = (H - dh) * 0.35;
+      dy = (H - dh) * 0.15;
     }
     sctx.fillStyle = '#08060c';
     sctx.fillRect(0, 0, W, H);
@@ -153,13 +153,13 @@ export async function analyzePortrait(): Promise<PortraitField> {
       const nx = x / (W - 1);
       const i = y * W + x;
 
-      // Crisp local contrast boost so eyes, eyelashes, smile teeth, nose bridge, hand & pendant read unmistakably
+      // Crisp local contrast boost so eyes, eyelashes, smile, nose pin, hand & hair read unmistakably
       const detail = rawLum[i] - blurLocal[i];
-      let lum = Math.max(0, Math.min(1, rawLum[i] + detail * 1.55));
-      // Sculpt contrast curve while keeping delicate shadow hair texture visible as soft faint typography
-      lum = Math.pow(lum, 1.16);
+      let lum = Math.max(0, Math.min(1, rawLum[i] + detail * 1.75));
+      // Gentle contrast curve that deepens hazy shadows while keeping luminous skin highlights crisp
+      lum = Math.pow(lum, 1.28);
       const sCurve = lum * lum * (3 - 2 * lum);
-      luminance[i] = Math.max(0, Math.min(1, sCurve * 0.94 + lum * 0.14));
+      luminance[i] = Math.max(0, Math.min(1, sCurve * 0.96 + lum * 0.12));
 
       // Sobel edge detector for crisp contours
       const xm = Math.max(0, x - 1);
@@ -174,18 +174,18 @@ export async function analyzePortrait(): Promise<PortraitField> {
         rawLum[yp * W + xm] + 2 * rawLum[yp * W + x] + rawLum[yp * W + xp];
       edges[i] = Math.min(1, Math.sqrt(gx * gx + gy * gy) * 1.9);
 
-      // Soft outer frame fade keeping bright upper background corners gentle
-      const dx = (nx - 0.50) / 0.55;
-      const dy = (ny - 0.45) / 0.58;
+      // Soft outer frame fade keeping bright upper curtain corners gentle so Palak's face glows brightest
+      const dx = (nx - 0.52) / 0.54;
+      const dy = (ny - 0.42) / 0.56;
       const rad = Math.sqrt(dx * dx + dy * dy);
-      const vRaw = 1 - Math.max(0, Math.min(1, (rad - 0.62) / 0.50));
+      const vRaw = 1 - Math.max(0, Math.min(1, (rad - 0.56) / 0.50));
       const vSmooth = vRaw * vRaw * (3 - 2 * vRaw);
-      const topCornerDim = Math.max(0, Math.min(1, 1 - Math.max(0, 0.24 - ny) * 1.7));
-      vignette[i] = 0.28 + 0.72 * vSmooth * (0.50 + 0.50 * topCornerDim);
+      const topCornerDim = Math.max(0, Math.min(1, 1 - Math.max(0, 0.22 - ny) * 2.1));
+      vignette[i] = 0.22 + 0.78 * vSmooth * (0.46 + 0.54 * topCornerDim);
 
-      // 2.5D depth dome: smooth portrait depth + subtle elliptical protrusion across face & shoulders
-      const dome = Math.max(0, 1 - ((nx - 0.50) ** 2 / 0.26 + (ny - 0.40) ** 2 / 0.30));
-      depth[i] = Math.max(0, Math.min(1, depthBlur[i] * 0.60 + dome * 0.48 + edges[i] * 0.08));
+      // 2.5D depth dome: smooth portrait depth + subtle elliptical protrusion across face & hand
+      const dome = Math.max(0, 1 - ((nx - 0.53) ** 2 / 0.25 + (ny - 0.36) ** 2 / 0.28));
+      depth[i] = Math.max(0, Math.min(1, depthBlur[i] * 0.58 + dome * 0.50 + edges[i] * 0.08));
     }
   }
 

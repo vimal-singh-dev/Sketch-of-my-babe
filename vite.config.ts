@@ -12,7 +12,7 @@ export default defineConfig(() => {
       tailwindcss(),
       VitePWA({
         registerType: 'autoUpdate',
-        includeAssets: ['icon.svg', 'apple-touch-icon.png', 'assets/aistudio/1791718730869_02a76471.jpg'],
+        includeAssets: ['icon.svg', 'apple-touch-icon.png', 'assets/aistudio/IMG_20261107_174249_225_e58bbc43.jpg'],
         manifest: {
           id: '/',
           name: 'A Thousand Ways to Love You — For Palak',

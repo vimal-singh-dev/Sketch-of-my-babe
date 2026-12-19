@@ -26,7 +26,7 @@ export interface SpotEventPayload {
 }
 
 export interface HotspotHitEvent {
-  id: 'eyes' | 'eyes-r' | 'smile' | 'necklace';
+  id: 'eyes' | 'eyes-r' | 'smile' | 'nosering';
   message: string;
   accent: 'lavender' | 'rose' | 'gold';
   clientX: number;
@@ -1335,11 +1335,11 @@ export const LovePortraitScene = forwardRef<LovePortraitSceneHandle, LovePortrai
         triggerBurst: () => {
           if (filmActive) finishFilm();
           const pts: Array<[number, number]> = [
-            [0.45, 0.65],
-            [0.58, 0.51],
-            [0.55, 0.17],
+            [0.43, 0.66],
+            [0.68, 0.72],
+            [0.63, 0.52],
+            [0.55, 0.57],
             [0.34, 0.45],
-            [0.68, 0.55],
           ];
           pts.forEach(([px, py]) => {
             pushTrailUv(px, py, 1.0);
