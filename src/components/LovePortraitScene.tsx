@@ -1,10 +1,20 @@
 import { forwardRef, useEffect, useImperativeHandle, useRef } from 'react';
 import * as THREE from 'three';
-import { PaletteTheme } from '../lib/phrases';
-import { buildPortraitTextures } from '../lib/portrait';
-import { buildTextAtlas } from '../lib/textAtlas';
+import { LOVE_CONFIG } from '../config/loveConfig';
+import { LOVE_PHRASES, LovePhrase, PaletteTheme } from '../lib/phrases';
+import { analyzePortrait, PortraitField } from '../lib/portrait';
+import { ATLAS_COLS, ATLAS_ROWS, buildPhraseAtlas } from '../lib/textAtlas';
 
-export type InteractionMode = 'bloom' | 'orbit' | 'pin';
+export type InteractionMode = 'bloom' | 'pick' | 'orbit';
+
+export interface PickedPhraseEvent {
+  instanceId: number;
+  phrase: LovePhrase;
+  originClientX: number;
+  originClientY: number;
+  currentClientX: number;
+  currentClientY: number;
+}
 
 export interface SpotEventPayload {
   clientX: number;
@@ -12,15 +22,25 @@ export interface SpotEventPayload {
   uvX: number;
   uvY: number;
   isDown: boolean;
-  spawnPhrase: boolean;
-  forcePin?: boolean;
+  nearestPhrase: LovePhrase;
+}
+
+export interface HotspotHitEvent {
+  id: 'eyes' | 'eyes-r' | 'smile' | 'necklace';
+  message: string;
+  accent: 'lavender' | 'rose' | 'gold';
+  clientX: number;
+  clientY: number;
 }
 
 export interface LovePortraitSceneHandle {
   replayFilm: () => void;
+  skipFilm: () => void;
   triggerBurst: () => void;
-  pulseAtClient: (clientX: number, clientY: number, emitCount?: number) => void;
+  pulseAtClient: (clientX: number, clientY: number, emitCount?: number, colorOverride?: [number, number, number]) => void;
+  releaseHiddenInstance: (instanceId: number) => void;
   resetView: () => void;
+  requestGyro: () => Promise<'granted' | 'denied' | 'unsupported'>;
 }
 
 interface LovePortraitSceneProps {
@@ -28,92 +48,158 @@ interface LovePortraitSceneProps {
   palette: PaletteTheme;
   onSpotMove?: (payload: SpotEventPayload) => void;
   onSpotEnd?: () => void;
+  onPickPhrase?: (event: PickedPhraseEvent) => void;
+  onHotspotHit?: (event: HotspotHitEvent) => void;
+  onHoldHeart?: (clientX: number, clientY: number) => void;
+  onIntroPhase?: (phase: 'opening' | 'spread' | 'assemble' | 'quote' | 'done') => void;
+  onWebGLUnavailable?: () => void;
   onFirstInteract?: () => void;
 }
 
-const TRAIL_LEN = 14;
-const BURST_COUNT = 820;
-const AMBIENT_COUNT = 380;
+const TRAIL_LEN = 16;
+const BURST_COUNT = 960;
+const AMBIENT_COUNT = 360;
+const HEART_PARTICLE_COUNT = 48;
 
-// Reusable module-scope math objects (zero GC in render loop)
+const GRID_HASH_X = 24;
+const GRID_HASH_Y = 36;
+
+// Reusable module-scope math helpers (zero GC inside animation loop)
 const _ndc = new THREE.Vector2();
 const _raycaster = new THREE.Raycaster();
 const _hitPoint = new THREE.Vector3();
 const _plane = new THREE.Plane(new THREE.Vector3(0, 0, 1), 0);
+const _planeNormal = new THREE.Vector3();
 const _invMat = new THREE.Matrix4();
 const _localHit = new THREE.Vector3();
+const _tmpColor = new THREE.Color();
 
-const PORTRAIT_VERTEX = /* glsl */ `
-  uniform sampler2D uDepthTex;
+const INSTANCED_VERTEX = /* glsl */ `
+  attribute vec3 aOffset;       // x, y, base z relief in portrait local space
+  attribute vec2 aSize;         // quad width, height
+  attribute vec2 aCell;         // col, row in shared phrase atlas
+  attribute vec2 aPortraitUv;   // u, v in 0..1 portrait space
+  attribute float aLum;         // center luminance for density/lift weighting
+  attribute float aSeed;        // random seed 0..1 per phrase
+  attribute vec3 aScatter;      // scattered 3D start position for cinematic intro assembly
+  attribute float aIndex;       // instance index for hiding while picked up & dragged
+
   uniform float uTime;
-  uniform float uReliefScale;
+  uniform float uAssemble;      // 0 = floating scattered phrases, 1 = assembled portrait
+  uniform float uAspect;
+  uniform float uHiddenIdx;     // currently picked-up instance index (-1 if none)
   uniform vec2 uSpotUv;
   uniform float uSpotPower;
   uniform vec3 uTrail[${TRAIL_LEN}];
+  uniform vec2 uHoldHeartUv;
+  uniform float uHoldHeartPower;
 
-  varying vec2 vUv;
-  varying float vBump;
-  varying float vTrailEnergy;
+  varying vec2 vAtlasUv;
+  varying vec2 vPortraitUv;
+  varying float vBloom;
+  varying float vSeed;
+  varying float vHidden;
+  varying float vSpotCore;
+  varying float vEdgeFade;
 
   void main() {
-    vUv = uv;
-    float depth = texture2D(uDepthTex, uv).r;
+    vSeed = aSeed;
+    vHidden = abs(aIndex - uHiddenIdx) < 0.5 ? 1.0 : 0.0;
 
-    // Gentle living breath
-    float breath = sin(uTime * 0.85 + uv.y * 2.5) * 0.018;
+    // Staggered smooth assembly timing so phrases glide organically into Palak's likeness
+    float localStart = aSeed * 0.32;
+    float localT = clamp((uAssemble - localStart) / 0.68, 0.0, 1.0);
+    float ease = 1.0 - pow(1.0 - localT, 3.0);
 
-    // Local bloom ripple under finger/spotlight
-    vec2 diff = uv - uSpotUv;
-    diff.x *= 0.692;
-    float d = length(diff);
-    float spotBump = exp(-d * d * 24.0) * uSpotPower;
-    float ripple = sin(d * 34.0 - uTime * 6.5) * exp(-d * 9.0) * uSpotPower * 0.028;
+    // Distance to active finger illumination field
+    vec2 sDiff = aPortraitUv - uSpotUv;
+    sDiff.x *= uAspect;
+    float sDist = length(sDiff);
+    float spotField = exp(-sDist * sDist * 19.0) * uSpotPower;
+    float spotCore = exp(-sDist * sDist * 65.0) * uSpotPower;
 
-    float trailE = spotBump;
+    float trailE = spotField;
     for (int i = 0; i < ${TRAIL_LEN}; i++) {
       vec3 tp = uTrail[i];
       if (tp.z > 0.01) {
-        vec2 td = uv - tp.xy;
-        td.x *= 0.692;
-        float tdist = length(td);
-        trailE = max(trailE, exp(-tdist * tdist * 34.0) * tp.z * 0.82);
+        vec2 td = aPortraitUv - tp.xy;
+        td.x *= uAspect;
+        float tDist = length(td);
+        trailE = max(trailE, exp(-tDist * tDist * 30.0) * tp.z * 0.92);
       }
     }
 
-    vBump = depth;
-    vTrailEnergy = clamp(trailE, 0.0, 1.0);
+    // Subtle bloom wave around held heart
+    vec2 hDiff = aPortraitUv - uHoldHeartUv;
+    hDiff.x *= uAspect;
+    float hDist = length(hDiff);
+    float heartWave = exp(-hDist * hDist * 18.0) * uHoldHeartPower;
+    trailE = max(trailE, heartWave);
 
-    vec3 pos = position;
-    pos.z += (depth - 0.35) * uReliefScale + breath + spotBump * 0.19 + ripple + trailE * 0.07;
+    vBloom = clamp(trailE, 0.0, 1.0);
+    vSpotCore = spotCore;
+    vEdgeFade = ease;
 
-    gl_Position = projectionMatrix * modelViewMatrix * vec4(pos, 1.0);
+    // Expand, float gently, lift forward in Z, and subtly rotate when illuminated by Palak's finger
+    float expand = 1.0 + vBloom * 0.58 + spotCore * 0.32 + (1.0 - ease) * 1.45;
+    float rotAngle = (vBloom * sin(uTime * 2.8 + aSeed * 25.0) * 0.09) + (1.0 - ease) * (aSeed - 0.5) * 0.45;
+    float ca = cos(rotAngle);
+    float sa = sin(rotAngle);
+
+    vec2 localQuad = position.xy * aSize * expand;
+    vec2 rotQuad = vec2(localQuad.x * ca - localQuad.y * sa, localQuad.x * sa + localQuad.y * ca);
+
+    // Compute exact cell UV inside the shared 7x8 multilingual phrase atlas (zero word clipping)
+    vec2 cellOrigin = vec2(aCell.x / ${ATLAS_COLS}.0, aCell.y / ${ATLAS_ROWS}.0);
+    vec2 cellSize = vec2(1.0 / ${ATLAS_COLS}.0, 1.0 / ${ATLAS_ROWS}.0);
+    // Tiny inset avoids neighbor cell mip bleed
+    vec2 padUv = mix(vec2(0.01, 0.05), vec2(0.99, 0.95), uv);
+    vAtlasUv = cellOrigin + padUv * cellSize;
+
+    // Compute sub-pixel portrait UV so letters follow Palak's exact contours
+    vPortraitUv = clamp(aPortraitUv + (rotQuad / vec2(3.6, 5.7)), 0.0, 1.0);
+
+    // Assemble from scattered 3D floating field to Palak's 2.5D relief portrait
+    float breathZ = sin(uTime * 0.9 + aPortraitUv.y * 2.8 + aSeed * 6.0) * 0.014;
+    float rippleZ = sin(sDist * 30.0 - uTime * 6.0) * exp(-sDist * 8.0) * uSpotPower * 0.04;
+    vec3 targetPos = aOffset + vec3(0.0, 0.0, breathZ + vBloom * 0.24 + spotCore * 0.14 + rippleZ);
+
+    // Outward gentle bloom wave pushing neighbor phrases slightly aside around finger center
+    if (sDist > 0.002 && uSpotPower > 0.01) {
+      vec2 pushDir = normalize(sDiff + vec2(0.0001));
+      targetPos.xy += vec2(pushDir.x / uAspect, pushDir.y) * spotField * 0.045;
+    }
+
+    vec3 driftScatter = aScatter + vec3(
+      sin(uTime * 0.45 + aSeed * 12.0) * 0.18,
+      cos(uTime * 0.38 + aSeed * 14.0) * 0.15,
+      sin(uTime * 0.55 + aSeed * 10.0) * 0.12
+    );
+
+    vec3 worldCenter = mix(driftScatter, targetPos, ease);
+    vec3 finalPos = worldCenter + vec3(rotQuad, 0.0);
+
+    gl_Position = projectionMatrix * modelViewMatrix * vec4(finalPos, 1.0);
   }
 `;
 
-const PORTRAIT_FRAGMENT = /* glsl */ `
-  uniform sampler2D uPortraitTex;
-  uniform sampler2D uMosaicTex;
-  uniform sampler2D uColorSeedTex;
+const INSTANCED_FRAGMENT = /* glsl */ `
+  uniform sampler2D uAtlasTex;
+  uniform sampler2D uMaskTex;  // Internal reference only: R=luminance, G=edge contour, B=vignette (NEVER drawn as background photo)
   uniform float uTime;
-  uniform float uAspect;
-  uniform vec2 uSpotUv;
-  uniform float uSpotPower;
-  uniform float uFilmGlow;
-  uniform vec3 uTrail[${TRAIL_LEN}];
   uniform vec3 uC1;
   uniform vec3 uC2;
   uniform vec3 uC3;
   uniform vec3 uC4;
+  uniform float uRevealGlow;
 
-  varying vec2 vUv;
-  varying float vBump;
-  varying float vTrailEnergy;
-
-  float hash21(vec2 p) {
-    p = fract(p * vec2(123.34, 456.21));
-    p += dot(p, p + 45.32);
-    return fract(p.x * p.y);
-  }
+  varying vec2 vAtlasUv;
+  varying vec2 vPortraitUv;
+  varying float vBloom;
+  varying float vSeed;
+  varying float vHidden;
+  varying float vSpotCore;
+  varying float vEdgeFade;
 
   vec3 samplePalette(float t) {
     float s = fract(t) * 4.0;
@@ -124,107 +210,50 @@ const PORTRAIT_FRAGMENT = /* glsl */ `
   }
 
   void main() {
-    // Accumulate spotlight + fading silk trail glow
-    vec2 sDiff = vUv - uSpotUv;
-    sDiff.x *= uAspect;
-    float sDist = length(sDiff);
+    if (vHidden > 0.5) discard;
 
-    float spotMask = exp(-sDist * sDist * 15.0) * uSpotPower;
-    float haloMask = exp(-sDist * sDist * 5.2) * uSpotPower;
+    // Sample crisp letter ink alpha strictly from the multilingual phrase atlas
+    float glyphAlpha = texture2D(uAtlasTex, vAtlasUv).a;
+    if (glyphAlpha < 0.06) discard;
 
-    float trailMask = 0.0;
-    float trailCore = 0.0;
-    for (int i = 0; i < ${TRAIL_LEN}; i++) {
-      vec3 tp = uTrail[i];
-      if (tp.z > 0.01) {
-        vec2 td = vUv - tp.xy;
-        td.x *= uAspect;
-        float tDist = length(td);
-        float w = exp(-tDist * tDist * 26.0) * tp.z;
-        trailMask = max(trailMask, w);
-        trailCore = max(trailCore, exp(-tDist * tDist * 70.0) * tp.z);
-      }
-    }
+    // Modulate ONLY the glyph ink brightness from Palak's portrait reference data
+    // Pure obsidian background remains completely empty between every letter stroke!
+    vec3 ref = texture2D(uMaskTex, vPortraitUv).rgb;
+    float lum = ref.r;
+    float edge = ref.g;
+    float vig = ref.b;
 
-    float bloomMask = clamp(max(spotMask * 1.18, trailMask * 0.96) + uFilmGlow * 0.35, 0.0, 1.0);
+    float portraitTone = pow(max(0.0001, clamp(lum * vig, 0.0, 1.0)), 0.90);
+    float contourBoost = smoothstep(0.18, 0.72, edge) * vig * 0.42;
 
-    // Subtle magnifying lens pinch directly under the finger
-    vec2 sampleUv = vUv;
-    float magPull = exp(-sDist * sDist * 22.0) * uSpotPower * 0.085;
-    sampleUv -= (vUv - uSpotUv) * magPull;
+    // During intro scatter phase, show glowing softly floating phrases before they form the portrait
+    float monoBrightness = mix(0.65, 0.06 + portraitTone * 1.18 + contourBoost, vEdgeFade);
+    vec3 monoCol = vec3(0.95, 0.93, 0.98) * monoBrightness;
 
-    vec3 pSample = texture2D(uPortraitTex, sampleUv).rgb;
-    float lum = pSample.r;
-    float edge = pSample.g;
-    float vig = pSample.b;
+    // Delicate ambient pearl/rose shimmer wave sweeping slowly over highlights
+    float idleWave = 0.5 + 0.5 * sin(uTime * 1.05 - vPortraitUv.y * 3.8 + vPortraitUv.x * 2.1 + vSeed * 0.8);
+    float idleGlint = pow(max(0.0001, idleWave), 6.0) * portraitTone * 0.24;
+    monoCol += mix(uC1, uC2, 0.5) * idleGlint;
 
-    // Woven multilingual fabric at two layered depths for endless zoom detail
-    vec2 mUv1 = vec2(sampleUv.x * 2.55, sampleUv.y * 3.70);
-    // Gentle organic horizontal row breathing under touch
-    mUv1.x += sin(sampleUv.y * 42.0 + uTime * 2.2) * 0.008 * bloomMask;
-    float glyph1 = texture2D(uMosaicTex, mUv1).r;
-    vec3 seed1 = texture2D(uColorSeedTex, mUv1).rgb;
+    // Rapid twinkling diamond sparkles on letters
+    float twinkle = pow(max(0.0001, 0.5 + 0.5 * sin(uTime * (4.2 + vSeed * 7.5) + vSeed * 62.8)), 10.0);
 
-    vec2 mUv2 = vec2(sampleUv.x * 5.10 + 0.21, sampleUv.y * 7.40 + 0.13);
-    float glyph2 = texture2D(uMosaicTex, mUv2).r;
+    // Radiant rose-pink, champagne-gold, soft lavender & white bloom under finger / trail / intro
+    float colorMask = clamp(vBloom + uRevealGlow * 0.55 + (1.0 - vEdgeFade) * 0.85, 0.0, 1.0);
+    float huePhase = vSeed + uTime * 0.09 + vPortraitUv.y * 0.35 + vPortraitUv.x * 0.20;
+    vec3 bloomHue = samplePalette(huePhase);
+    vec3 whiteHot = vec3(1.0, 0.98, 0.99);
 
-    // Combine primary crisp phrases + subtle fine background whisper phrases
-    float woven = clamp(glyph1 * 1.08 + glyph2 * 0.36 * (0.45 + 0.55 * (1.0 - lum)), 0.0, 1.0);
+    vec3 litCol = mix(bloomHue, whiteHot, clamp(vSpotCore * 0.52 + twinkle * 0.48, 0.0, 0.82));
+    litCol *= (0.86 + portraitTone * 0.48 + vBloom * 0.62);
 
-    // Soft halo behind lit letters using slight multi-tap offset
-    float haloTex = (
-      texture2D(uMosaicTex, mUv1 + vec2(0.0032, 0.0)).r +
-      texture2D(uMosaicTex, mUv1 - vec2(0.0032, 0.0)).r +
-      texture2D(uMosaicTex, mUv1 + vec2(0.0, 0.0032)).r +
-      texture2D(uMosaicTex, mUv1 - vec2(0.0, 0.0032)).r
-    ) * 0.25;
+    vec3 finalCol = mix(monoCol, litCol, colorMask);
+    finalCol += mix(whiteHot, bloomHue, 0.4) * twinkle * (0.20 * vig + vBloom * 1.35);
 
-    // Monochrome portrait value driven directly by Palak's photo luminance & edges
-    float portraitBase = pow(max(0.0001, clamp(lum * vig, 0.0, 1.0)), 0.92);
-    float sketchLine = smoothstep(0.18, 0.72, edge) * vig * 0.36;
+    // Boost ink visibility delicately in bright highlights & under finger bloom
+    float outAlpha = glyphAlpha * clamp(mix(0.75, 0.14 + portraitTone * 0.88 + contourBoost * 0.45, vEdgeFade) + colorMask * 0.65, 0.0, 1.0);
 
-    // Crisp monochrome silver-ivory letters forming Palak's unmistakably smiling face
-    float monoIntensity = woven * (0.11 + portraitBase * 1.18 + sketchLine * 0.55);
-    // Keep very delicate hint of smooth photographic tone so eyes, smile & necklace stay razor-clear
-    float photoSub = portraitBase * 0.17 + sketchLine * 0.14;
-    vec3 monoColor = vec3(0.95, 0.93, 0.97) * (monoIntensity + photoSub);
-
-    // Soft ambient shimmer sparkle sweeping slowly even when untouched
-    float idleWave = 0.5 + 0.5 * sin(uTime * 1.15 - sampleUv.y * 3.8 + sampleUv.x * 2.2);
-    float idleShimmer = pow(max(0.0001, idleWave), 5.0) * portraitBase * woven * 0.28;
-    monoColor += mix(uC1, uC2, 0.5) * idleShimmer;
-
-    // Per-phrase vibrant prism bloom color under spotlight & drag trail
-    float huePhase = seed1.r + uTime * 0.08 + sampleUv.y * 0.35 + sampleUv.x * 0.22;
-    vec3 prismColor = samplePalette(huePhase);
-    vec3 whiteHot = vec3(1.0, 0.97, 0.99);
-
-    // Diamond glitter flecks embedded directly in the woven letters
-    vec2 cell = floor(mUv1 * vec2(26.0, 38.0));
-    float ch = hash21(cell);
-    float twinkle = pow(max(0.0001, 0.5 + 0.5 * sin(uTime * (5.5 + ch * 8.0) + ch * 62.8)), 10.0);
-    float microGlitter = twinkle * (glyph1 + glyph2 * 0.5) * (0.28 * vig + bloomMask * 1.65);
-
-    // Radiant bloom glow over letters when touched/dragged
-    float litLetter = woven * (0.58 + portraitBase * 0.95 + bloomMask * 0.65);
-    vec3 bloomLetters = mix(prismColor, whiteHot, clamp(spotMask * 0.42 + trailCore * 0.35 + microGlitter * 0.4, 0.0, 0.85)) * litLetter * 1.48;
-    vec3 bloomHalo = prismColor * (haloTex * 0.68 + 0.18 * (0.45 + portraitBase)) * bloomMask;
-
-    // Soft glowing aura around the spotlight center (like the golden/rose lens flare in the video)
-    vec3 auraCol = mix(uC1, uC2, 0.5 + 0.5 * sin(uTime * 1.6 + sDiff.x * 5.0)) * haloMask * (0.28 + portraitBase * 0.22);
-
-    vec3 finalCol = mix(monoColor, bloomLetters + bloomHalo, bloomMask);
-    finalCol += auraCol;
-    finalCol += mix(whiteHot, prismColor, 0.45) * microGlitter * 0.92;
-
-    // Subtle filmic edge vignette so the canvas blends effortlessly into #07050b obsidian
-    float outerX = smoothstep(0.0, 0.07, vUv.x) * smoothstep(1.0, 0.93, vUv.x);
-    float outerY = smoothstep(0.0, 0.055, vUv.y) * smoothstep(1.0, 0.945, vUv.y);
-    float frameFade = outerX * outerY;
-    vec3 bg = vec3(0.027, 0.020, 0.043);
-    finalCol = mix(bg, finalCol, 0.16 + 0.84 * frameFade);
-
-    gl_FragColor = vec4(finalCol, 1.0);
+    gl_FragColor = vec4(finalCol, outAlpha);
   }
 `;
 
@@ -242,10 +271,10 @@ const STAR_VERTEX = /* glsl */ `
 
   void main() {
     vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
-    float twinkle = 0.55 + 0.45 * sin(uTime * (2.5 + fract(aPhase) * 4.5) + aPhase * 6.2831);
+    float twinkle = 0.55 + 0.45 * sin(uTime * (2.6 + fract(aPhase) * 4.5) + aPhase * 6.2831);
     vAlpha = aAlpha * twinkle;
     vColor = aColor;
-    gl_PointSize = aSize * uPixelRatio * (5.8 / max(1.0, -mvPos.z));
+    gl_PointSize = aSize * uPixelRatio * (5.6 / max(1.0, -mvPos.z));
     gl_Position = projectionMatrix * mvPos;
   }
 `;
@@ -258,61 +287,123 @@ const STAR_FRAGMENT = /* glsl */ `
     vec2 p = gl_PointCoord - 0.5;
     float d = length(p);
     if (d > 0.5) discard;
-
-    // Crisp 4-point diamond glitter star + radiant soft bokeh core
     float core = exp(-d * d * 24.0);
-    float crossX = exp(-abs(p.y) * 26.0) * exp(-abs(p.x) * 4.8);
-    float crossY = exp(-abs(p.x) * 26.0) * exp(-abs(p.y) * 4.8);
-    float star = clamp(core + (crossX + crossY) * 0.72, 0.0, 1.0);
-
+    float cx = exp(-abs(p.y) * 26.0) * exp(-abs(p.x) * 4.6);
+    float cy = exp(-abs(p.x) * 26.0) * exp(-abs(p.y) * 4.6);
+    float star = clamp(core + (cx + cy) * 0.72, 0.0, 1.0);
     vec3 col = mix(vColor, vec3(1.0, 0.99, 1.0), core * 0.7);
     gl_FragColor = vec4(col, star * vAlpha);
   }
 `;
 
+const HEART_FRAGMENT = /* glsl */ `
+  varying float vAlpha;
+  varying vec3 vColor;
+
+  void main() {
+    vec2 p = (gl_PointCoord - 0.5) * 2.35;
+    p.y = -p.y + 0.14;
+    float a = p.x * p.x + p.y * p.y - 0.58;
+    float h = a * a * a - p.x * p.x * p.y * p.y * p.y * 1.15;
+    if (h > 0.18) discard;
+    float fill = smoothstep(0.18, -0.06, h);
+    float glow = exp(-max(0.0, h) * 8.0) * 0.55;
+    float alpha = clamp(fill + glow, 0.0, 1.0) * vAlpha;
+    vec3 col = mix(vColor, vec3(1.0, 0.95, 0.98), fill * 0.42);
+    gl_FragColor = vec4(col, alpha);
+  }
+`;
+
+interface PhraseRecord {
+  idx: number;
+  u: number;
+  v: number;
+  phraseIdx: number;
+}
+
 export const LovePortraitScene = forwardRef<LovePortraitSceneHandle, LovePortraitSceneProps>(
-  function LovePortraitScene({ mode, palette, onSpotMove, onSpotEnd, onFirstInteract }, ref) {
+  function LovePortraitScene(
+    {
+      mode,
+      palette,
+      onSpotMove,
+      onSpotEnd,
+      onPickPhrase,
+      onHotspotHit,
+      onHoldHeart,
+      onIntroPhase,
+      onWebGLUnavailable,
+      onFirstInteract,
+    },
+    ref
+  ) {
     const mountRef = useRef<HTMLDivElement | null>(null);
     const modeRef = useRef<InteractionMode>(mode);
     const paletteRef = useRef<PaletteTheme>(palette);
-    const callbacksRef = useRef({ onSpotMove, onSpotEnd, onFirstInteract });
-    const controlsApiRef = useRef<{
-      replayFilm: () => void;
-      triggerBurst: () => void;
-      pulseAtClient: (clientX: number, clientY: number, emitCount?: number) => void;
-      resetView: () => void;
-    } | null>(null);
+    const cbRef = useRef({
+      onSpotMove,
+      onSpotEnd,
+      onPickPhrase,
+      onHotspotHit,
+      onHoldHeart,
+      onIntroPhase,
+      onWebGLUnavailable,
+      onFirstInteract,
+    });
+    const apiRef = useRef<LovePortraitSceneHandle | null>(null);
 
     modeRef.current = mode;
     paletteRef.current = palette;
-    callbacksRef.current = { onSpotMove, onSpotEnd, onFirstInteract };
+    cbRef.current = {
+      onSpotMove,
+      onSpotEnd,
+      onPickPhrase,
+      onHotspotHit,
+      onHoldHeart,
+      onIntroPhase,
+      onWebGLUnavailable,
+      onFirstInteract,
+    };
 
     useImperativeHandle(ref, () => ({
-      replayFilm: () => controlsApiRef.current?.replayFilm(),
-      triggerBurst: () => controlsApiRef.current?.triggerBurst(),
-      pulseAtClient: (x, y, n) => controlsApiRef.current?.pulseAtClient(x, y, n),
-      resetView: () => controlsApiRef.current?.resetView(),
+      replayFilm: () => apiRef.current?.replayFilm(),
+      skipFilm: () => apiRef.current?.skipFilm(),
+      triggerBurst: () => apiRef.current?.triggerBurst(),
+      pulseAtClient: (x, y, n, c) => apiRef.current?.pulseAtClient(x, y, n, c),
+      releaseHiddenInstance: (id) => apiRef.current?.releaseHiddenInstance(id),
+      resetView: () => apiRef.current?.resetView(),
+      requestGyro: () => apiRef.current?.requestGyro() ?? Promise.resolve('unsupported'),
     }));
 
     useEffect(() => {
       const container = mountRef.current;
       if (!container) return;
 
-      // Detect software WebGL from GPU renderer string (never UA)
+      // Check WebGL availability & software renderer
+      let hasWebGL = true;
       const isSoftwareGl = (() => {
         try {
-          const probeCanvas = document.createElement('canvas');
-          const gl = probeCanvas.getContext('webgl2') || probeCanvas.getContext('webgl');
-          if (!gl) return true;
+          const probe = document.createElement('canvas');
+          const gl = probe.getContext('webgl2') || probe.getContext('webgl');
+          if (!gl) {
+            hasWebGL = false;
+            return true;
+          }
           const ext = gl.getExtension('WEBGL_debug_renderer_info');
           const param = ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER;
           const gpu = String(gl.getParameter(param) || '');
           gl.getExtension('WEBGL_lose_context')?.loseContext();
           return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
         } catch {
+          hasWebGL = false;
           return true;
         }
       })();
+
+      if (!hasWebGL) {
+        cbRef.current.onWebGLUnavailable?.();
+        return;
+      }
 
       const prefersReducedMotion =
         typeof window !== 'undefined' &&
@@ -321,14 +412,21 @@ export const LovePortraitScene = forwardRef<LovePortraitSceneHandle, LovePortrai
       let disposed = false;
       let frameId = 0;
 
-      const renderer = new THREE.WebGLRenderer({
-        antialias: !isSoftwareGl,
-        powerPreference: 'high-performance',
-        alpha: false,
-      });
+      let renderer: THREE.WebGLRenderer;
+      try {
+        renderer = new THREE.WebGLRenderer({
+          antialias: !isSoftwareGl,
+          powerPreference: 'high-performance',
+          alpha: false,
+        });
+      } catch {
+        cbRef.current.onWebGLUnavailable?.();
+        return;
+      }
+
       renderer.outputColorSpace = THREE.SRGBColorSpace;
       renderer.toneMapping = THREE.ACESFilmicToneMapping;
-      renderer.toneMappingExposure = 1.1;
+      renderer.toneMappingExposure = 1.12;
       const dpr = isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2);
       renderer.setPixelRatio(dpr);
       renderer.setClearColor(0x07050b, 1);
@@ -342,148 +440,240 @@ export const LovePortraitScene = forwardRef<LovePortraitSceneHandle, LovePortrai
 
       const scene = new THREE.Scene();
       scene.background = new THREE.Color(0x07050b);
-      scene.fog = new THREE.FogExp2(0x07050b, 0.085);
+      scene.fog = new THREE.FogExp2(0x07050b, 0.055);
 
-      const width = container.clientWidth || window.innerWidth;
-      const height = container.clientHeight || window.innerHeight;
-      const camera = new THREE.PerspectiveCamera(44, width / height, 0.1, 40);
+      const vw = container.clientWidth || window.innerWidth;
+      const vh = container.clientHeight || window.innerHeight;
+      const camera = new THREE.PerspectiveCamera(44, vw / vh, 0.1, 45);
 
-      // World portrait dimensions matching Palak's cropped portrait ratio
       const portraitW = 3.6;
-      const portraitH = 5.2;
+      const portraitH = 5.7;
+      const aspect = portraitW / portraitH;
 
-      const computeFitZ = (vw: number, vh: number) => {
-        const aspect = vw / Math.max(1, vh);
+      const computeFitZ = (w: number, h: number) => {
+        const a = w / Math.max(1, h);
         const halfFov = THREE.MathUtils.degToRad(camera.fov * 0.5);
-        const distH = (portraitH * 0.52) / Math.tan(halfFov);
-        const distW = (portraitW * 0.52) / (Math.tan(halfFov) * aspect);
-        // Frame slightly closer on vertical phones so Palak fills the phone viewport lushly
-        return Math.max(distH, distW) * (aspect < 0.72 ? 0.96 : 1.03);
+        const distH = (portraitH * 0.53) / Math.tan(halfFov);
+        const distW = (portraitW * 0.52) / (Math.tan(halfFov) * a);
+        return Math.max(distH, distW) * (a < 0.72 ? 0.96 : 1.02);
       };
 
-      let fitZ = computeFitZ(width, height);
+      let fitZ = computeFitZ(vw, vh);
       camera.position.set(0, 0, fitZ);
-      renderer.setSize(width, height, false);
+      renderer.setSize(vw, vh, false);
 
-      // Group holding portrait + floating 3D tunnel phrases + glitter particles
       const heroGroup = new THREE.Group();
       scene.add(heroGroup);
 
-      // Build procedural text atlas immediately, then refresh once Google Fonts finish loading
+      // Subtle midnight-purple radial aura behind the typography portrait (NOT a photo)
+      const auraGeo = new THREE.PlaneGeometry(portraitW * 1.9, portraitH * 1.6, 1, 1);
+      const auraMat = new THREE.ShaderMaterial({
+        uniforms: {
+          uC1: { value: new THREE.Color(...paletteRef.current.c1) },
+          uC3: { value: new THREE.Color(...paletteRef.current.c3) },
+        },
+        vertexShader: `
+          varying vec2 vUv;
+          void main() {
+            vUv = uv;
+            gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+          }
+        `,
+        fragmentShader: `
+          uniform vec3 uC1;
+          uniform vec3 uC3;
+          varying vec2 vUv;
+          void main() {
+            float d = length((vUv - vec2(0.5, 0.52)) * vec2(1.4, 1.1));
+            float g = exp(-d * d * 4.5) * 0.14;
+            vec3 col = mix(vec3(0.11, 0.06, 0.18), mix(uC1, uC3, 0.6), 0.25) * g;
+            gl_FragColor = vec4(col, 1.0);
+          }
+        `,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+      });
+      const auraPlane = new THREE.Mesh(auraGeo, auraMat);
+      auraPlane.position.z = -0.65;
+      heroGroup.add(auraPlane);
+
+      // Build crisp shared multilingual phrase atlas
       const maxAniso = renderer.capabilities.getMaxAnisotropy();
-      let textAtlas = buildTextAtlas(maxAniso);
+      let phraseAtlas = buildPhraseAtlas(maxAniso);
 
-      // Placeholder white/dark textures until Palak's portrait finishes loading
-      const fallbackData = new Uint8Array([120, 40, 200, 255]);
-      const emptyTex = new THREE.DataTexture(fallbackData, 1, 1);
-      emptyTex.needsUpdate = true;
+      // Adaptive phrase density (~7,200 on mobile portrait screens, ~8,800 on larger desktops)
+      const isCompact = Math.min(window.innerWidth, window.innerHeight) < 520;
+      const COLS = isCompact ? 34 : 38;
+      const ROWS = isCompact ? 212 : 230;
+      const INSTANCE_COUNT = COLS * ROWS; // 7,208 mobile / 8,740 desktop
 
-      // Persistent 14-point trail uniform
+      // Shared trail & shader uniforms
       const trailUniforms = Array.from({ length: TRAIL_LEN }, () => new THREE.Vector3(0.5, 0.5, 0));
 
-      const portraitMat = new THREE.ShaderMaterial({
+      // Temporary 1x1 mask until portrait finishes analyzing
+      const dummyMask = new THREE.DataTexture(new Uint8Array([140, 20, 255, 255]), 1, 1);
+      dummyMask.needsUpdate = true;
+
+      const textMat = new THREE.ShaderMaterial({
         uniforms: {
-          uPortraitTex: { value: emptyTex },
-          uDepthTex: { value: emptyTex },
-          uMosaicTex: { value: textAtlas.mosaicTex },
-          uColorSeedTex: { value: textAtlas.colorSeedTex },
+          uAtlasTex: { value: phraseAtlas.texture },
+          uMaskTex: { value: dummyMask },
           uTime: { value: 0 },
-          uAspect: { value: portraitW / portraitH },
-          uReliefScale: { value: 0.48 },
-          uSpotUv: { value: new THREE.Vector2(0.5, 0.5) },
+          uAssemble: { value: prefersReducedMotion ? 1.0 : 0.0 },
+          uAspect: { value: aspect },
+          uHiddenIdx: { value: -1 },
+          uSpotUv: { value: new THREE.Vector2(0.5, 0.54) },
           uSpotPower: { value: 0 },
-          uFilmGlow: { value: 0 },
+          uRevealGlow: { value: 0 },
           uTrail: { value: trailUniforms },
+          uHoldHeartUv: { value: new THREE.Vector2(0.5, 0.5) },
+          uHoldHeartPower: { value: 0 },
           uC1: { value: new THREE.Color(...paletteRef.current.c1) },
           uC2: { value: new THREE.Color(...paletteRef.current.c2) },
           uC3: { value: new THREE.Color(...paletteRef.current.c3) },
           uC4: { value: new THREE.Color(...paletteRef.current.c4) },
         },
-        vertexShader: PORTRAIT_VERTEX,
-        fragmentShader: PORTRAIT_FRAGMENT,
-        side: THREE.FrontSide,
-      });
-
-      const portraitGeo = new THREE.PlaneGeometry(portraitW, portraitH, 96, 138);
-      const portraitMesh = new THREE.Mesh(portraitGeo, portraitMat);
-      heroGroup.add(portraitMesh);
-
-      // Soft subtle dark rim plane behind portrait for depth feel when orbiting
-      const backGeo = new THREE.PlaneGeometry(portraitW * 1.06, portraitH * 1.06, 1, 1);
-      const backMat = new THREE.MeshBasicMaterial({
-        color: 0x0b0712,
+        vertexShader: INSTANCED_VERTEX,
+        fragmentShader: INSTANCED_FRAGMENT,
         transparent: true,
-        opacity: 0.9,
-      });
-      const backPlane = new THREE.Mesh(backGeo, backMat);
-      backPlane.position.z = -0.35;
-      heroGroup.add(backPlane);
-
-      // 3D floating hero phrase sprites that shine brightly during zoom-in tunnel (like video intro/outro)
-      const tunnelSprites: Array<{
-        sprite: THREE.Sprite;
-        basePos: THREE.Vector3;
-        phase: number;
-      }> = [];
-      const tunnelGroup = new THREE.Group();
-      heroGroup.add(tunnelGroup);
-
-      textAtlas.heroTextures.forEach((tex, i) => {
-        const sMat = new THREE.SpriteMaterial({
-          map: tex,
-          transparent: true,
-          opacity: 0,
-          blending: THREE.AdditiveBlending,
-          depthWrite: false,
-        });
-        const sprite = new THREE.Sprite(sMat);
-        const angle = (i / textAtlas.heroTextures.length) * Math.PI * 2;
-        const radius = i % 3 === 0 ? 0.35 : 0.78 + (i % 2) * 0.45;
-        const bx = Math.cos(angle) * radius * 0.95;
-        const by = Math.sin(angle) * radius * 1.15;
-        const bz = 0.42 + (i % 4) * 0.36;
-        sprite.position.set(bx, by, bz);
-        sprite.scale.set(1.55, 0.39, 1);
-        tunnelGroup.add(sprite);
-        tunnelSprites.push({ sprite, basePos: new THREE.Vector3(bx, by, bz), phase: i * 0.8 });
+        depthWrite: false,
       });
 
-      if (typeof document !== 'undefined' && document.fonts?.ready) {
-        document.fonts.ready.then(() => {
-          if (disposed) return;
-          const fresh = buildTextAtlas(maxAniso);
-          portraitMat.uniforms.uMosaicTex.value = fresh.mosaicTex;
-          portraitMat.uniforms.uColorSeedTex.value = fresh.colorSeedTex;
-          tunnelSprites.forEach((entry, idx) => {
-            const mat = entry.sprite.material as THREE.SpriteMaterial;
-            if (fresh.heroTextures[idx]) {
-              mat.map = fresh.heroTextures[idx];
-              mat.needsUpdate = true;
-            }
-          });
-          textAtlas.dispose();
-          textAtlas = fresh;
-        });
+      // Build single-draw-call InstancedBufferGeometry
+      const baseQuad = new THREE.PlaneGeometry(1, 1);
+      const instGeo = new THREE.InstancedBufferGeometry();
+      instGeo.index = baseQuad.index;
+      instGeo.attributes.position = baseQuad.attributes.position;
+      instGeo.attributes.uv = baseQuad.attributes.uv;
+      instGeo.instanceCount = INSTANCE_COUNT;
+
+      const aOffset = new Float32Array(INSTANCE_COUNT * 3);
+      const aSize = new Float32Array(INSTANCE_COUNT * 2);
+      const aCell = new Float32Array(INSTANCE_COUNT * 2);
+      const aPortraitUv = new Float32Array(INSTANCE_COUNT * 2);
+      const aLum = new Float32Array(INSTANCE_COUNT);
+      const aSeed = new Float32Array(INSTANCE_COUNT);
+      const aScatter = new Float32Array(INSTANCE_COUNT * 3);
+      const aIndex = new Float32Array(INSTANCE_COUNT);
+
+      // Spatial hash grid for instant O(1) phrase picking on touch / long-press
+      const spatialGrid: PhraseRecord[][] = Array.from(
+        { length: GRID_HASH_X * GRID_HASH_Y },
+        () => []
+      );
+      const phraseRecords: PhraseRecord[] = new Array(INSTANCE_COUNT);
+
+      const cellStepW = portraitW / COLS;
+      const cellStepH = portraitH / ROWS;
+
+      let ptr = 0;
+      for (let r = 0; r < ROWS; r++) {
+        // Stagger odd rows for organic woven fabric rhythm
+        const rowShift = (r % 2) * 0.5;
+        const v = (r + 0.5) / ROWS;
+        for (let c = 0; c < COLS; c++) {
+          const idx = ptr++;
+          const u = Math.min(0.999, Math.max(0.001, (c + 0.5 + rowShift) / (COLS + 0.5)));
+          const phraseIdx = (idx * 17 + r * 7 + c * 3) % LOVE_PHRASES.length;
+          const colIdx = phraseIdx % ATLAS_COLS;
+          const rowIdx = Math.floor(phraseIdx / ATLAS_COLS);
+
+          const lx = (u - 0.5) * portraitW;
+          const ly = (v - 0.5) * portraitH;
+          const seed = Math.random();
+
+          aOffset[idx * 3] = lx;
+          aOffset[idx * 3 + 1] = ly;
+          aOffset[idx * 3 + 2] = 0;
+
+          // Subtle natural phrase width & height filling the portrait tightly while staying readable on zoom
+          const wScale = cellStepW * (1.26 + seed * 0.14);
+          const hScale = cellStepH * (1.58 + (seed * 0.22));
+          aSize[idx * 2] = wScale;
+          aSize[idx * 2 + 1] = hScale;
+
+          aCell[idx * 2] = colIdx;
+          aCell[idx * 2 + 1] = ATLAS_ROWS - 1 - rowIdx; // flip Y for WebGL UV
+
+          aPortraitUv[idx * 2] = u;
+          aPortraitUv[idx * 2 + 1] = v;
+          aLum[idx] = 0.5;
+          aSeed[idx] = seed;
+          aIndex[idx] = idx;
+
+          // Scattered 3D galaxy field for cinematic intro assembly
+          const theta = seed * Math.PI * 2;
+          const phi = Math.acos(2 * Math.random() - 1);
+          const rad = 1.6 + Math.random() * 4.4;
+          aScatter[idx * 3] = Math.sin(phi) * Math.cos(theta) * rad * 0.85;
+          aScatter[idx * 3 + 1] = Math.cos(phi) * rad * 1.15;
+          aScatter[idx * 3 + 2] = -0.8 + Math.random() * 3.8;
+
+          const rec: PhraseRecord = { idx, u, v, phraseIdx };
+          phraseRecords[idx] = rec;
+          const gx = Math.max(0, Math.min(GRID_HASH_X - 1, Math.floor(u * GRID_HASH_X)));
+          const gy = Math.max(0, Math.min(GRID_HASH_Y - 1, Math.floor(v * GRID_HASH_Y)));
+          spatialGrid[gy * GRID_HASH_X + gx].push(rec);
+        }
       }
 
-      // Ambient twinkling diamond dust floating in 3D space
+      instGeo.setAttribute('aOffset', new THREE.InstancedBufferAttribute(aOffset, 3));
+      instGeo.setAttribute('aSize', new THREE.InstancedBufferAttribute(aSize, 2));
+      instGeo.setAttribute('aCell', new THREE.InstancedBufferAttribute(aCell, 2));
+      instGeo.setAttribute('aPortraitUv', new THREE.InstancedBufferAttribute(aPortraitUv, 2));
+      instGeo.setAttribute('aLum', new THREE.InstancedBufferAttribute(aLum, 1));
+      instGeo.setAttribute('aSeed', new THREE.InstancedBufferAttribute(aSeed, 1));
+      instGeo.setAttribute('aScatter', new THREE.InstancedBufferAttribute(aScatter, 3));
+      instGeo.setAttribute('aIndex', new THREE.InstancedBufferAttribute(aIndex, 1));
+
+      const instMesh = new THREE.Mesh(instGeo, textMat);
+      instMesh.frustumCulled = false;
+      heroGroup.add(instMesh);
+
+      const findNearestPhrase = (u: number, v: number): PhraseRecord => {
+        const gx = Math.max(0, Math.min(GRID_HASH_X - 1, Math.floor(u * GRID_HASH_X)));
+        const gy = Math.max(0, Math.min(GRID_HASH_Y - 1, Math.floor(v * GRID_HASH_Y)));
+        let best = phraseRecords[0];
+        let bestD2 = Infinity;
+        for (let oy = -1; oy <= 1; oy++) {
+          const ny = gy + oy;
+          if (ny < 0 || ny >= GRID_HASH_Y) continue;
+          for (let ox = -1; ox <= 1; ox++) {
+            const nx = gx + ox;
+            if (nx < 0 || nx >= GRID_HASH_X) continue;
+            const bucket = spatialGrid[ny * GRID_HASH_X + nx];
+            for (let k = 0; k < bucket.length; k++) {
+              const rec = bucket[k];
+              const dx = (rec.u - u) * aspect;
+              const dy = rec.v - v;
+              const d2 = dx * dx + dy * dy;
+              if (d2 < bestD2) {
+                bestD2 = d2;
+                best = rec;
+              }
+            }
+          }
+        }
+        return best;
+      };
+
+      // Ambient twinkling starlight dust
       const ambPos = new Float32Array(AMBIENT_COUNT * 3);
       const ambCol = new Float32Array(AMBIENT_COUNT * 3);
       const ambSize = new Float32Array(AMBIENT_COUNT);
       const ambAlpha = new Float32Array(AMBIENT_COUNT);
       const ambPhase = new Float32Array(AMBIENT_COUNT);
-
       for (let i = 0; i < AMBIENT_COUNT; i++) {
-        ambPos[i * 3] = (Math.random() - 0.5) * portraitW * 1.35;
-        ambPos[i * 3 + 1] = (Math.random() - 0.5) * portraitH * 1.25;
-        ambPos[i * 3 + 2] = -0.25 + Math.random() * 1.85;
-        ambSize[i] = 6 + Math.random() * 14;
-        ambAlpha[i] = 0.25 + Math.random() * 0.65;
+        ambPos[i * 3] = (Math.random() - 0.5) * portraitW * 1.45;
+        ambPos[i * 3 + 1] = (Math.random() - 0.5) * portraitH * 1.3;
+        ambPos[i * 3 + 2] = -0.35 + Math.random() * 2.1;
+        ambSize[i] = 5 + Math.random() * 12;
+        ambAlpha[i] = 0.22 + Math.random() * 0.62;
         ambPhase[i] = Math.random() * 10;
         const c = i % 3 === 0 ? paletteRef.current.c1 : i % 3 === 1 ? paletteRef.current.c2 : paletteRef.current.c3;
-        ambCol[i * 3] = 0.55 + c[0] * 0.45;
-        ambCol[i * 3 + 1] = 0.55 + c[1] * 0.45;
-        ambCol[i * 3 + 2] = 0.55 + c[2] * 0.45;
+        ambCol[i * 3] = 0.58 + c[0] * 0.42;
+        ambCol[i * 3 + 1] = 0.58 + c[1] * 0.42;
+        ambCol[i * 3 + 2] = 0.58 + c[2] * 0.42;
       }
 
       const ambGeo = new THREE.BufferGeometry();
@@ -493,7 +683,7 @@ export const LovePortraitScene = forwardRef<LovePortraitSceneHandle, LovePortrai
       ambGeo.setAttribute('aAlpha', new THREE.BufferAttribute(ambAlpha, 1));
       ambGeo.setAttribute('aPhase', new THREE.BufferAttribute(ambPhase, 1));
 
-      const ambMat = new THREE.ShaderMaterial({
+      const starMat = new THREE.ShaderMaterial({
         uniforms: {
           uTime: { value: 0 },
           uPixelRatio: { value: dpr },
@@ -505,15 +695,67 @@ export const LovePortraitScene = forwardRef<LovePortraitSceneHandle, LovePortrai
         depthWrite: false,
       });
 
-      const ambPoints = new THREE.Points(ambGeo, ambMat);
+      const ambPoints = new THREE.Points(ambGeo, starMat);
       ambPoints.frustumCulled = false;
       heroGroup.add(ambPoints);
 
-      // Interactive dynamic glitter burst pool (zero-GC ring buffer)
+      // Subtle floating glowing mini hearts pool
+      const hPos = new Float32Array(HEART_PARTICLE_COUNT * 3);
+      const hVel = new Float32Array(HEART_PARTICLE_COUNT * 3);
+      const hLife = new Float32Array(HEART_PARTICLE_COUNT);
+      const hMax = new Float32Array(HEART_PARTICLE_COUNT);
+      const hSize = new Float32Array(HEART_PARTICLE_COUNT);
+      const hAlpha = new Float32Array(HEART_PARTICLE_COUNT);
+      const hCol = new Float32Array(HEART_PARTICLE_COUNT * 3);
+      const hPhase = new Float32Array(HEART_PARTICLE_COUNT);
+      let hCursor = 0;
+
+      for (let i = 0; i < HEART_PARTICLE_COUNT; i++) {
+        // Seed a few delicate drifting ambient hearts gently floating around Palak
+        hPos[i * 3] = (Math.random() - 0.5) * portraitW * 1.15;
+        hPos[i * 3 + 1] = (Math.random() - 0.5) * portraitH;
+        hPos[i * 3 + 2] = 0.25 + Math.random() * 0.9;
+        hVel[i * 3] = (Math.random() - 0.5) * 0.05;
+        hVel[i * 3 + 1] = 0.08 + Math.random() * 0.12;
+        hVel[i * 3 + 2] = 0;
+        hLife[i] = i < 12 ? 3 + Math.random() * 4 : 0;
+        hMax[i] = 7;
+        hSize[i] = 16 + Math.random() * 14;
+        hAlpha[i] = 0;
+        hPhase[i] = Math.random() * 10;
+        hCol[i * 3] = 1.0;
+        hCol[i * 3 + 1] = 0.52;
+        hCol[i * 3 + 2] = 0.74;
+      }
+
+      const heartGeo = new THREE.BufferGeometry();
+      heartGeo.setAttribute('position', new THREE.BufferAttribute(hPos, 3));
+      heartGeo.setAttribute('aColor', new THREE.BufferAttribute(hCol, 3));
+      heartGeo.setAttribute('aSize', new THREE.BufferAttribute(hSize, 1));
+      heartGeo.setAttribute('aAlpha', new THREE.BufferAttribute(hAlpha, 1));
+      heartGeo.setAttribute('aPhase', new THREE.BufferAttribute(hPhase, 1));
+
+      const heartMat = new THREE.ShaderMaterial({
+        uniforms: {
+          uTime: { value: 0 },
+          uPixelRatio: { value: dpr },
+        },
+        vertexShader: STAR_VERTEX,
+        fragmentShader: HEART_FRAGMENT,
+        transparent: true,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      });
+
+      const heartPoints = new THREE.Points(heartGeo, heartMat);
+      heartPoints.frustumCulled = false;
+      heroGroup.add(heartPoints);
+
+      // Interactive dynamic glitter burst pool
       const bPos = new Float32Array(BURST_COUNT * 3);
       const bVel = new Float32Array(BURST_COUNT * 3);
       const bLife = new Float32Array(BURST_COUNT);
-      const bMaxLife = new Float32Array(BURST_COUNT);
+      const bMax = new Float32Array(BURST_COUNT);
       const bSize = new Float32Array(BURST_COUNT);
       const bAlpha = new Float32Array(BURST_COUNT);
       const bCol = new Float32Array(BURST_COUNT * 3);
@@ -522,9 +764,6 @@ export const LovePortraitScene = forwardRef<LovePortraitSceneHandle, LovePortrai
 
       for (let i = 0; i < BURST_COUNT; i++) {
         bPos[i * 3 + 2] = -50;
-        bLife[i] = 0;
-        bMaxLife[i] = 1;
-        bAlpha[i] = 0;
         bSize[i] = 12;
         bPhase[i] = Math.random() * 10;
       }
@@ -536,41 +775,90 @@ export const LovePortraitScene = forwardRef<LovePortraitSceneHandle, LovePortrai
       burstGeo.setAttribute('aAlpha', new THREE.BufferAttribute(bAlpha, 1));
       burstGeo.setAttribute('aPhase', new THREE.BufferAttribute(bPhase, 1));
 
-      const burstPoints = new THREE.Points(burstGeo, ambMat);
+      const burstPoints = new THREE.Points(burstGeo, starMat);
       burstPoints.frustumCulled = false;
       heroGroup.add(burstPoints);
 
-      const emitGlitterAtUv = (uvX: number, uvY: number, count: number, spread = 0.22) => {
+      const emitHeartAtUv = (uvX: number, uvY: number, colorRGB?: [number, number, number]) => {
+        const idx = hCursor;
+        hCursor = (hCursor + 1) % HEART_PARTICLE_COUNT;
+        hPos[idx * 3] = (uvX - 0.5) * portraitW + (Math.random() - 0.5) * 0.14;
+        hPos[idx * 3 + 1] = (uvY - 0.5) * portraitH + (Math.random() - 0.5) * 0.14;
+        hPos[idx * 3 + 2] = 0.45;
+        hVel[idx * 3] = (Math.random() - 0.5) * 0.18;
+        hVel[idx * 3 + 1] = 0.34 + Math.random() * 0.25;
+        hVel[idx * 3 + 2] = 0.08;
+        hLife[idx] = 2.4 + Math.random() * 1.4;
+        hMax[idx] = hLife[idx];
+        hSize[idx] = 22 + Math.random() * 18;
+        const c = colorRGB ?? [1.0, 0.48, 0.72];
+        hCol[idx * 3] = c[0];
+        hCol[idx * 3 + 1] = c[1];
+        hCol[idx * 3 + 2] = c[2];
+      };
+
+      const emitGlitterAtUv = (
+        uvX: number,
+        uvY: number,
+        count: number,
+        spread = 0.22,
+        colorOverride?: [number, number, number]
+      ) => {
         const lx = (uvX - 0.5) * portraitW;
         const ly = (uvY - 0.5) * portraitH;
         const pal = paletteRef.current;
-        const colors = [pal.c1, pal.c2, pal.c3, pal.c4, [1, 0.98, 0.96] as [number, number, number]];
+        const cols: Array<[number, number, number]> = colorOverride
+          ? [colorOverride, [1, 0.96, 0.92], pal.c2]
+          : [pal.c1, pal.c2, pal.c3, pal.c4];
 
         for (let i = 0; i < count; i++) {
           const idx = bCursor;
           bCursor = (bCursor + 1) % BURST_COUNT;
-          const angle = Math.random() * Math.PI * 2;
-          const r = Math.random() * spread;
-          bPos[idx * 3] = lx + Math.cos(angle) * r;
-          bPos[idx * 3 + 1] = ly + Math.sin(angle) * r;
-          bPos[idx * 3 + 2] = 0.26 + Math.random() * 0.42;
-
-          const speed = 0.14 + Math.random() * 0.55;
-          bVel[idx * 3] = Math.cos(angle) * speed;
-          bVel[idx * 3 + 1] = Math.sin(angle) * speed + 0.22;
-          bVel[idx * 3 + 2] = 0.08 + Math.random() * 0.34;
-
-          const life = 0.75 + Math.random() * 1.15;
+          const ang = Math.random() * Math.PI * 2;
+          const rad = Math.random() * spread;
+          bPos[idx * 3] = lx + Math.cos(ang) * rad;
+          bPos[idx * 3 + 1] = ly + Math.sin(ang) * rad;
+          bPos[idx * 3 + 2] = 0.28 + Math.random() * 0.44;
+          const spd = 0.14 + Math.random() * 0.52;
+          bVel[idx * 3] = Math.cos(ang) * spd;
+          bVel[idx * 3 + 1] = Math.sin(ang) * spd + 0.20;
+          bVel[idx * 3 + 2] = 0.08 + Math.random() * 0.3;
+          const life = 0.7 + Math.random() * 1.1;
           bLife[idx] = life;
-          bMaxLife[idx] = life;
-          bSize[idx] = 10 + Math.random() * 20;
-          bAlpha[idx] = 1;
-
-          const c = colors[Math.floor(Math.random() * colors.length)];
+          bMax[idx] = life;
+          bSize[idx] = 9 + Math.random() * 19;
+          const c = cols[Math.floor(Math.random() * cols.length)];
           bCol[idx * 3] = c[0];
           bCol[idx * 3 + 1] = c[1];
           bCol[idx * 3 + 2] = c[2];
         }
+      };
+
+      // Emit a sculpted outline heart made of sparkles when Palak holds a finger still!
+      const emitFormedHeartAtUv = (uvX: number, uvY: number) => {
+        const lx = (uvX - 0.5) * portraitW;
+        const ly = (uvY - 0.5) * portraitH;
+        const steps = 42;
+        for (let i = 0; i < steps; i++) {
+          const t = (i / steps) * Math.PI * 2;
+          const hx = 16 * Math.sin(t) ** 3;
+          const hy = 13 * Math.cos(t) - 5 * Math.cos(2 * t) - 2 * Math.cos(3 * t) - Math.cos(4 * t);
+          const idx = bCursor;
+          bCursor = (bCursor + 1) % BURST_COUNT;
+          bPos[idx * 3] = lx + hx * 0.022;
+          bPos[idx * 3 + 1] = ly + hy * 0.022;
+          bPos[idx * 3 + 2] = 0.42;
+          bVel[idx * 3] = hx * 0.008 + (Math.random() - 0.5) * 0.04;
+          bVel[idx * 3 + 1] = hy * 0.008 + 0.08;
+          bVel[idx * 3 + 2] = 0.06;
+          bLife[idx] = 1.65 + Math.random() * 0.45;
+          bMax[idx] = bLife[idx];
+          bSize[idx] = 16 + Math.random() * 10;
+          bCol[idx * 3] = 1.0;
+          bCol[idx * 3 + 1] = i % 3 === 0 ? 0.88 : 0.48;
+          bCol[idx * 3 + 2] = i % 3 === 0 ? 0.65 : 0.72;
+        }
+        emitHeartAtUv(uvX, uvY, [1.0, 0.46, 0.70]);
       };
 
       const pushTrailUv = (uvX: number, uvY: number, strength = 1.0) => {
@@ -580,56 +868,160 @@ export const LovePortraitScene = forwardRef<LovePortraitSceneHandle, LovePortrai
         trailUniforms[0].set(uvX, uvY, strength);
       };
 
-      // Load Palak's photo texture asynchronously
-      let disposePortrait: (() => void) | null = null;
-      buildPortraitTextures(maxAniso).then((bundle) => {
-        if (disposed) {
-          bundle.dispose();
-          return;
+      // Load internal portrait reference field & update instanced 2.5D relief + packed mask texture
+      let maskTex: THREE.DataTexture | null = null;
+      let portraitReady = false;
+      analyzePortrait().then((field: PortraitField) => {
+        if (disposed) return;
+
+        // Pack luminance, Sobel edges, and vignette into internal reference mask texture (NEVER rendered as photo!)
+        const packed = new Uint8Array(field.width * field.height * 4);
+        for (let i = 0; i < field.width * field.height; i++) {
+          packed[i * 4] = Math.round(field.luminance[i] * 255);
+          packed[i * 4 + 1] = Math.round(field.edges[i] * 255);
+          packed[i * 4 + 2] = Math.round(field.vignette[i] * 255);
+          packed[i * 4 + 3] = 255;
         }
-        portraitMat.uniforms.uPortraitTex.value = bundle.portraitTex;
-        portraitMat.uniforms.uDepthTex.value = bundle.depthTex;
-        disposePortrait = bundle.dispose;
+        maskTex = new THREE.DataTexture(packed, field.width, field.height, THREE.RGBAFormat);
+        // Flip Y so texture v=0 matches WebGL bottom & field.luminance row 0 is top
+        maskTex.flipY = true;
+        maskTex.colorSpace = THREE.NoColorSpace;
+        maskTex.minFilter = THREE.LinearFilter;
+        maskTex.magFilter = THREE.LinearFilter;
+        maskTex.needsUpdate = true;
+        textMat.uniforms.uMaskTex.value = maskTex;
+
+        // Sculpt real 2.5D relief Z-position and per-instance highlight scale from Palak's photo
+        const offAttr = instGeo.attributes.aOffset as THREE.InstancedBufferAttribute;
+        const lumAttr = instGeo.attributes.aLum as THREE.InstancedBufferAttribute;
+        const sizeAttr = instGeo.attributes.aSize as THREE.InstancedBufferAttribute;
+
+        for (let i = 0; i < INSTANCE_COUNT; i++) {
+          const u = aPortraitUv[i * 2];
+          const v = aPortraitUv[i * 2 + 1];
+          const lum = field.sampleLuminance(u, v) * field.sampleVignette(u, v);
+          const d = field.sampleDepth(u, v);
+          offAttr.setZ(i, (d - 0.36) * 0.62);
+          lumAttr.setX(i, lum);
+          // Slightly bolder text scale in bright highlights (smile, cheeks, pendant) & finer in shadows
+          const baseW = aSize[i * 2];
+          const baseH = aSize[i * 2 + 1];
+          sizeAttr.setXY(i, baseW * (0.94 + lum * 0.16), baseH * (0.92 + lum * 0.24));
+        }
+        offAttr.needsUpdate = true;
+        lumAttr.needsUpdate = true;
+        sizeAttr.needsUpdate = true;
+        portraitReady = true;
       });
 
-      // Interaction & cinematic camera state
-      let zoomFactor = 1.0; // 1.0 = full fit, 0.22 = super close-up into letters
-      let targetZoom = 1.0;
-      let rotY = 0;
+      // Refresh phrase atlas once Google Fonts load for razor-sharp Indic, CJK, Arabic & Latin scripts
+      if (typeof document !== 'undefined' && document.fonts?.ready) {
+        document.fonts.ready.then(() => {
+          if (disposed) return;
+          const fresh = buildPhraseAtlas(maxAniso);
+          textMat.uniforms.uAtlasTex.value = fresh.texture;
+          phraseAtlas.dispose();
+          phraseAtlas = fresh;
+        });
+      }
+
+      // Camera, pan, zoom, parallax & gyro state
+      let zoomFactor = prefersReducedMotion ? 1.0 : 0.34;
+      let targetZoom = prefersReducedMotion ? 1.0 : 0.34;
+      let panX = 0;
+      let panY = 0;
+      let targetPanX = 0;
+      let targetPanY = 0;
       let rotX = 0;
-      let targetRotY = 0;
+      let rotY = 0;
       let targetRotX = 0;
+      let targetRotY = 0;
+      let gyroRotX = 0;
+      let gyroRotY = 0;
 
       const spotTarget = new THREE.Vector2(0.5, 0.56);
       const spotCurrent = new THREE.Vector2(0.5, 0.56);
       let spotPowerTarget = 0;
       let spotPowerCurrent = 0;
-      let trailEmitAccum = 0;
-      let phraseEmitAccum = 0;
-      let lastPhraseClientX = -999;
-      let lastPhraseClientY = -999;
-      let lastTapTime = 0;
-      let interactedOnce = false;
+      let holdHeartPower = 0;
+      let holdHeartTarget = 0;
 
-      // Cinematic intro choreography (matches video: close-up letters -> zoom out to portrait -> glowing sweep)
+      // Cinematic intro state machine (matching exact 8-beat emotional opening!)
       let filmActive = !prefersReducedMotion;
       let filmTime = 0;
-      const FILM_DURATION = 9.2;
+      let lastReportedPhase: 'opening' | 'spread' | 'assemble' | 'quote' | 'done' = prefersReducedMotion ? 'done' : 'opening';
+      cbRef.current.onIntroPhase?.(lastReportedPhase);
 
-      const cancelFilm = () => {
-        if (filmActive) filmActive = false;
-        if (!interactedOnce) {
-          interactedOnce = true;
-          callbacksRef.current.onFirstInteract?.();
+      const reportPhase = (p: typeof lastReportedPhase) => {
+        if (lastReportedPhase !== p) {
+          lastReportedPhase = p;
+          cbRef.current.onIntroPhase?.(p);
         }
       };
 
-      // Active pointers for pinch-to-zoom & smooth dragging
+      let interactedOnce = false;
+      const markInteracted = () => {
+        if (!interactedOnce) {
+          interactedOnce = true;
+          cbRef.current.onFirstInteract?.();
+        }
+      };
+
+      const finishFilm = () => {
+        filmActive = false;
+        textMat.uniforms.uAssemble.value = 1.0;
+        textMat.uniforms.uRevealGlow.value = 0.0;
+        targetZoom = 1.0;
+        targetPanX = 0;
+        targetPanY = 0;
+        targetRotX = 0;
+        targetRotY = 0;
+        spotPowerTarget = 0;
+        reportPhase('done');
+      };
+
+      // Gyroscope subtle parallax (safe on iOS/Android)
+      const handleOrientation = (e: DeviceOrientationEvent) => {
+        if (e.gamma === null || e.beta === null) return;
+        gyroRotY = THREE.MathUtils.clamp((e.gamma / 45) * 0.16, -0.16, 0.16);
+        gyroRotX = THREE.MathUtils.clamp(((e.beta - 45) / 45) * 0.12, -0.12, 0.12);
+      };
+      let gyroListening = false;
+      const enableGyroListener = () => {
+        if (!gyroListening && typeof window !== 'undefined' && 'DeviceOrientationEvent' in window) {
+          window.addEventListener('deviceorientation', handleOrientation);
+          gyroListening = true;
+        }
+      };
+
+      // Gesture tracking: pinch-to-zoom, two-finger pan, long-press phrase pick, hold-to-heart, double-tap zoom
       const activePointers = new Map<number, { x: number; y: number }>();
       let prevPinchDist = 0;
+      let prevPinchMidX = 0;
+      let prevPinchMidY = 0;
       let isPointerDown = false;
+      let downStartX = 0;
+      let downStartY = 0;
       let lastDragX = 0;
       let lastDragY = 0;
+      let lastTapTime = 0;
+      let trailAccum = 0;
+      let lastHotspotTrigger = 0;
+      let longPressTimer: number | null = null;
+      let holdHeartTimer: number | null = null;
+      let hasTriggeredPickThisGesture = false;
+
+      const clearHoldTimers = () => {
+        if (longPressTimer !== null) {
+          window.clearTimeout(longPressTimer);
+          longPressTimer = null;
+        }
+        if (holdHeartTimer !== null) {
+          window.clearTimeout(holdHeartTimer);
+          holdHeartTimer = null;
+        }
+        holdHeartTarget = 0;
+      };
 
       const raycastUv = (clientX: number, clientY: number): THREE.Vector2 | null => {
         const rect = canvas.getBoundingClientRect();
@@ -637,8 +1029,8 @@ export const LovePortraitScene = forwardRef<LovePortraitSceneHandle, LovePortrai
         _ndc.x = ((clientX - rect.left) / rect.width) * 2 - 1;
         _ndc.y = -((clientY - rect.top) / rect.height) * 2 + 1;
         _raycaster.setFromCamera(_ndc, camera);
-        // Intersect plane aligned with heroGroup's front
-        _plane.set(new THREE.Vector3(0, 0, 1).applyQuaternion(heroGroup.quaternion), 0);
+        _planeNormal.set(0, 0, 1).applyQuaternion(heroGroup.quaternion);
+        _plane.setFromNormalAndCoplanarPoint(_planeNormal, heroGroup.position);
         if (_raycaster.ray.intersectPlane(_plane, _hitPoint)) {
           _invMat.copy(heroGroup.matrixWorld).invert();
           _localHit.copy(_hitPoint).applyMatrix4(_invMat);
@@ -649,79 +1041,159 @@ export const LovePortraitScene = forwardRef<LovePortraitSceneHandle, LovePortrai
         return null;
       };
 
-      const applySpotAtClient = (
-        clientX: number,
-        clientY: number,
-        isDown: boolean,
-        allowSpawn: boolean,
-        forcePin = false
-      ) => {
+      const checkHotspot = (uv: THREE.Vector2, clientX: number, clientY: number) => {
+        const now = performance.now();
+        if (now - lastHotspotTrigger < 1400) return;
+        for (const hs of LOVE_CONFIG.hotspots) {
+          const d = Math.hypot((uv.x - hs.u) * aspect, uv.y - hs.v);
+          if (d <= hs.radius) {
+            lastHotspotTrigger = now;
+            if (hs.accent === 'gold') {
+              emitGlitterAtUv(uv.x, uv.y, 44, 0.25, [1.0, 0.84, 0.44]);
+            } else if (hs.accent === 'rose') {
+              emitGlitterAtUv(uv.x, uv.y, 38, 0.26, [1.0, 0.48, 0.72]);
+              emitHeartAtUv(uv.x, uv.y, [1.0, 0.5, 0.74]);
+            } else {
+              emitGlitterAtUv(uv.x, uv.y, 32, 0.24, [0.80, 0.64, 1.0]);
+            }
+            cbRef.current.onHotspotHit?.({
+              id: hs.id,
+              message: hs.message,
+              accent: hs.accent,
+              clientX,
+              clientY,
+            });
+            break;
+          }
+        }
+      };
+
+      const triggerPickAtClient = (clientX: number, clientY: number) => {
+        const uv = raycastUv(clientX, clientY);
+        if (!uv) return;
+        const rec = findNearestPhrase(uv.x, uv.y);
+        const phrase = LOVE_PHRASES[rec.phraseIdx];
+        textMat.uniforms.uHiddenIdx.value = rec.idx;
+        hasTriggeredPickThisGesture = true;
+        emitGlitterAtUv(rec.u, rec.v, 22, 0.18);
+        cbRef.current.onPickPhrase?.({
+          instanceId: rec.idx,
+          phrase,
+          originClientX: clientX,
+          originClientY: clientY,
+          currentClientX: clientX,
+          currentClientY: clientY,
+        });
+      };
+
+      const updateSpotAt = (clientX: number, clientY: number, isDown: boolean, allowHotspot = false) => {
         const uv = raycastUv(clientX, clientY);
         if (!uv) return;
         spotTarget.copy(uv);
         spotPowerTarget = 1.0;
 
-        // Subtle dreamy parallax tilt toward finger in bloom/pin mode
         if (modeRef.current !== 'orbit') {
-          targetRotY = THREE.MathUtils.clamp((uv.x - 0.5) * 0.24, -0.18, 0.18);
-          targetRotX = THREE.MathUtils.clamp(-(uv.y - 0.5) * 0.16, -0.14, 0.14);
+          targetRotY = THREE.MathUtils.clamp((uv.x - 0.5) * 0.22, -0.18, 0.18);
+          targetRotX = THREE.MathUtils.clamp(-(uv.y - 0.5) * 0.15, -0.13, 0.13);
         }
 
-        const nowDist = Math.hypot(clientX - lastPhraseClientX, clientY - lastPhraseClientY);
-        if (isDown && (trailEmitAccum > 0.04 || forcePin)) {
+        if (isDown && trailAccum > 0.032) {
           pushTrailUv(uv.x, uv.y, 1.0);
-          emitGlitterAtUv(uv.x, uv.y, forcePin ? 28 : 9, forcePin ? 0.30 : 0.16);
-          trailEmitAccum = 0;
+          emitGlitterAtUv(uv.x, uv.y, 8, 0.16);
+          if (Math.random() < 0.08) emitHeartAtUv(uv.x, uv.y);
+          trailAccum = 0;
         }
 
-        const shouldSpawn =
-          allowSpawn && (forcePin || (isDown && (nowDist > 86 || phraseEmitAccum > 0.34)));
+        if (allowHotspot) checkHotspot(uv, clientX, clientY);
 
-        if (shouldSpawn) {
-          lastPhraseClientX = clientX;
-          lastPhraseClientY = clientY;
-          phraseEmitAccum = 0;
-        }
-
-        callbacksRef.current.onSpotMove?.({
+        const rec = findNearestPhrase(uv.x, uv.y);
+        cbRef.current.onSpotMove?.({
           clientX,
           clientY,
           uvX: uv.x,
           uvY: uv.y,
           isDown,
-          spawnPhrase: shouldSpawn,
-          forcePin,
+          nearestPhrase: LOVE_PHRASES[rec.phraseIdx],
         });
       };
 
       const handlePointerDown = (e: PointerEvent) => {
-        cancelFilm();
+        markInteracted();
+        if (filmActive) finishFilm();
+
         canvas.setPointerCapture(e.pointerId);
         activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
+        // Two-finger pinch/pan immediately cancels single-finger holds
         if (activePointers.size === 2) {
+          clearHoldTimers();
           const pts = Array.from(activePointers.values());
           prevPinchDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+          prevPinchMidX = (pts[0].x + pts[1].x) * 0.5;
+          prevPinchMidY = (pts[0].y + pts[1].y) * 0.5;
           return;
         }
 
         isPointerDown = true;
+        hasTriggeredPickThisGesture = false;
+        downStartX = e.clientX;
+        downStartY = e.clientY;
         lastDragX = e.clientX;
         lastDragY = e.clientY;
 
-        // Double-tap zoom toggle
+        // Double-tap zooms directly into the tapped facial region (or toggles back out)
         const now = performance.now();
         if (now - lastTapTime < 280) {
-          targetZoom = targetZoom < 0.65 ? 1.0 : 0.44;
+          clearHoldTimers();
+          if (targetZoom < 0.65) {
+            targetZoom = 1.0;
+            targetPanX = 0;
+            targetPanY = 0;
+          } else {
+            const uv = raycastUv(e.clientX, e.clientY);
+            targetZoom = 0.36;
+            if (uv) {
+              targetPanX = -(uv.x - 0.5) * portraitW * 0.72;
+              targetPanY = -(uv.y - 0.5) * portraitH * 0.72;
+            }
+          }
+          lastTapTime = 0;
+          return;
         }
         lastTapTime = now;
 
+        if (modeRef.current === 'pick') {
+          triggerPickAtClient(e.clientX, e.clientY);
+          return;
+        }
+
         if (modeRef.current === 'bloom') {
-          applySpotAtClient(e.clientX, e.clientY, true, true, false);
+          updateSpotAt(e.clientX, e.clientY, true, true);
           const uv = raycastUv(e.clientX, e.clientY);
-          if (uv) emitGlitterAtUv(uv.x, uv.y, 24, 0.28);
-        } else if (modeRef.current === 'pin') {
-          applySpotAtClient(e.clientX, e.clientY, true, true, true);
+          if (uv) emitGlitterAtUv(uv.x, uv.y, 18, 0.22);
+
+          // Long press picks up the real sentence right under Palak's finger
+          clearHoldTimers();
+          const cx = e.clientX;
+          const cy = e.clientY;
+          longPressTimer = window.setTimeout(() => {
+            if (isPointerDown && !hasTriggeredPickThisGesture && activePointers.size === 1) {
+              triggerPickAtClient(cx, cy);
+            }
+          }, 340);
+
+          // Extended still hold gently forms a glowing heart!
+          holdHeartTimer = window.setTimeout(() => {
+            if (isPointerDown && activePointers.size === 1 && !hasTriggeredPickThisGesture) {
+              const huv = raycastUv(cx, cy);
+              if (huv) {
+                textMat.uniforms.uHoldHeartUv.value.copy(huv);
+                holdHeartTarget = 1.0;
+                emitFormedHeartAtUv(huv.x, huv.y);
+                cbRef.current.onHoldHeart?.(cx, cy);
+              }
+            }
+          }, 700);
         }
       };
 
@@ -730,16 +1202,31 @@ export const LovePortraitScene = forwardRef<LovePortraitSceneHandle, LovePortrai
           activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
         }
 
-        // Two-finger pinch zoom works in every mode!
+        // Two-finger pinch zoom + two-finger pan
         if (activePointers.size === 2) {
+          clearHoldTimers();
           const pts = Array.from(activePointers.values());
           const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+          const midX = (pts[0].x + pts[1].x) * 0.5;
+          const midY = (pts[0].y + pts[1].y) * 0.5;
+
           if (prevPinchDist > 8) {
             const ratio = prevPinchDist / Math.max(8, dist);
-            targetZoom = THREE.MathUtils.clamp(targetZoom * ratio, 0.24, 1.38);
+            targetZoom = THREE.MathUtils.clamp(targetZoom * ratio, 0.22, 1.38);
           }
+          const panScale = 0.0055 * targetZoom;
+          targetPanX = THREE.MathUtils.clamp(targetPanX + (midX - prevPinchMidX) * panScale, -1.85, 1.85);
+          targetPanY = THREE.MathUtils.clamp(targetPanY - (midY - prevPinchMidY) * panScale, -2.55, 2.55);
+
           prevPinchDist = dist;
+          prevPinchMidX = midX;
+          prevPinchMidY = midY;
           return;
+        }
+
+        // Cancel stationary long-press/heart if finger starts dragging clearly
+        if (isPointerDown && Math.hypot(e.clientX - downStartX, e.clientY - downStartY) > 12) {
+          clearHoldTimers();
         }
 
         if (modeRef.current === 'orbit' && isPointerDown) {
@@ -747,16 +1234,15 @@ export const LovePortraitScene = forwardRef<LovePortraitSceneHandle, LovePortrai
           const dy = e.clientY - lastDragY;
           lastDragX = e.clientX;
           lastDragY = e.clientY;
-          targetRotY = THREE.MathUtils.clamp(targetRotY + dx * 0.0065, -0.78, 0.78);
-          targetRotX = THREE.MathUtils.clamp(targetRotX + dy * 0.0052, -0.52, 0.52);
+          targetRotY = THREE.MathUtils.clamp(targetRotY + dx * 0.0062, -0.72, 0.72);
+          targetRotX = THREE.MathUtils.clamp(targetRotX + dy * 0.005, -0.46, 0.46);
           return;
         }
 
-        if (isPointerDown) {
-          applySpotAtClient(e.clientX, e.clientY, true, modeRef.current === 'bloom', false);
-        } else if (e.pointerType === 'mouse' && modeRef.current === 'bloom') {
-          // Gentle hover glow on desktop mouse
-          applySpotAtClient(e.clientX, e.clientY, false, false, false);
+        if (isPointerDown && modeRef.current === 'bloom') {
+          updateSpotAt(e.clientX, e.clientY, true, false);
+        } else if (!isPointerDown && e.pointerType === 'mouse' && modeRef.current === 'bloom') {
+          updateSpotAt(e.clientX, e.clientY, false, false);
         }
       };
 
@@ -764,21 +1250,22 @@ export const LovePortraitScene = forwardRef<LovePortraitSceneHandle, LovePortrai
         activePointers.delete(e.pointerId);
         if (activePointers.size < 2) prevPinchDist = 0;
         if (activePointers.size === 0) {
+          clearHoldTimers();
           isPointerDown = false;
           spotPowerTarget = 0;
           if (modeRef.current !== 'orbit') {
-            targetRotY = 0;
             targetRotX = 0;
+            targetRotY = 0;
           }
-          callbacksRef.current.onSpotEnd?.();
+          cbRef.current.onSpotEnd?.();
         }
       };
 
       const handleWheel = (e: WheelEvent) => {
         e.preventDefault();
-        cancelFilm();
-        const delta = e.deltaY * 0.0009;
-        targetZoom = THREE.MathUtils.clamp(targetZoom + delta, 0.24, 1.38);
+        markInteracted();
+        if (filmActive) finishFilm();
+        targetZoom = THREE.MathUtils.clamp(targetZoom + e.deltaY * 0.00085, 0.22, 1.38);
       };
 
       const handleContextLost = (e: Event) => {
@@ -795,53 +1282,84 @@ export const LovePortraitScene = forwardRef<LovePortraitSceneHandle, LovePortrai
       canvas.addEventListener('wheel', handleWheel, { passive: false });
       canvas.addEventListener('webglcontextlost', handleContextLost, false);
 
-      // Expose imperative controls to React shell
-      controlsApiRef.current = {
+      // Expose imperative methods
+      apiRef.current = {
         replayFilm: () => {
           filmActive = true;
           filmTime = 0;
+          targetPanX = 0;
+          targetPanY = 0;
           targetRotX = 0;
           targetRotY = 0;
-          spotPowerTarget = 0.95;
-          emitGlitterAtUv(0.5, 0.56, 65, 0.65);
+          targetZoom = 0.36;
+          textMat.uniforms.uAssemble.value = 0;
+          reportPhase('opening');
+        },
+        skipFilm: () => {
+          finishFilm();
         },
         triggerBurst: () => {
-          cancelFilm();
-          const spots: Array<[number, number]> = [
-            [0.48, 0.60],
-            [0.54, 0.48],
-            [0.36, 0.52],
-            [0.64, 0.58],
-            [0.48, 0.30],
-            [0.50, 0.72],
+          if (filmActive) finishFilm();
+          const pts: Array<[number, number]> = [
+            [0.45, 0.65],
+            [0.58, 0.51],
+            [0.55, 0.17],
+            [0.34, 0.45],
+            [0.68, 0.55],
           ];
-          spots.forEach(([sx, sy]) => {
-            pushTrailUv(sx, sy, 1.0);
-            emitGlitterAtUv(sx, sy, 58, 0.42);
+          pts.forEach(([px, py]) => {
+            pushTrailUv(px, py, 1.0);
+            emitGlitterAtUv(px, py, 56, 0.36);
+            emitHeartAtUv(px, py);
           });
-          spotTarget.set(0.5, 0.55);
+          spotTarget.set(0.54, 0.52);
           spotPowerTarget = 1.0;
           setTimeout(() => {
             if (!isPointerDown) spotPowerTarget = 0;
           }, 950);
         },
-        pulseAtClient: (clientX: number, clientY: number, emitCount = 10) => {
-          cancelFilm();
+        pulseAtClient: (clientX, clientY, emitCount = 8, colorOverride) => {
           const uv = raycastUv(clientX, clientY);
           if (!uv) return;
           spotTarget.copy(uv);
           spotPowerTarget = 1.0;
           pushTrailUv(uv.x, uv.y, 1.0);
-          emitGlitterAtUv(uv.x, uv.y, emitCount, 0.22);
+          emitGlitterAtUv(uv.x, uv.y, emitCount, 0.18, colorOverride);
+        },
+        releaseHiddenInstance: (id: number) => {
+          if (Math.abs(textMat.uniforms.uHiddenIdx.value - id) < 0.5) {
+            textMat.uniforms.uHiddenIdx.value = -1;
+          }
         },
         resetView: () => {
           targetZoom = 1.0;
+          targetPanX = 0;
+          targetPanY = 0;
           targetRotX = 0;
           targetRotY = 0;
+          textMat.uniforms.uHiddenIdx.value = -1;
+        },
+        requestGyro: async () => {
+          if (typeof window === 'undefined' || !('DeviceOrientationEvent' in window)) {
+            return 'unsupported';
+          }
+          const DOE = DeviceOrientationEvent as unknown as {
+            requestPermission?: () => Promise<'granted' | 'denied'>;
+          };
+          if (typeof DOE.requestPermission === 'function') {
+            try {
+              const res = await DOE.requestPermission();
+              if (res === 'granted') enableGyroListener();
+              return res;
+            } catch {
+              return 'denied';
+            }
+          }
+          enableGyroListener();
+          return 'granted';
         },
       };
 
-      // Responsive resize handler
       const resizeObserver = new ResizeObserver((entries) => {
         const entry = entries[0];
         if (!entry) return;
@@ -854,7 +1372,6 @@ export const LovePortraitScene = forwardRef<LovePortraitSceneHandle, LovePortrai
       });
       resizeObserver.observe(container);
 
-      // Software WebGL GPU-sync pacing helper
       const afterDraw = (cb: () => void) => {
         const gl = renderer.getContext() as WebGL2RenderingContext;
         if (!gl || typeof gl.fenceSync !== 'function') {
@@ -869,9 +1386,8 @@ export const LovePortraitScene = forwardRef<LovePortraitSceneHandle, LovePortrai
             return;
           }
           const state = sync && gl.getSyncParameter(sync, gl.SYNC_STATUS);
-          if (state === gl.UNSIGNALED) {
-            frameId = window.setTimeout(poll, 5);
-          } else {
+          if (state === gl.UNSIGNALED) frameId = window.setTimeout(poll, 5);
+          else {
             if (sync) gl.deleteSync(sync);
             frameId = window.setTimeout(cb, 80);
           }
@@ -881,7 +1397,6 @@ export const LovePortraitScene = forwardRef<LovePortraitSceneHandle, LovePortrai
 
       let lastTime = performance.now();
       let elapsed = 0;
-      let filmTrailTimer = 0;
 
       const tick = () => {
         if (disposed) return;
@@ -889,111 +1404,105 @@ export const LovePortraitScene = forwardRef<LovePortraitSceneHandle, LovePortrai
         const dt = Math.min(0.05, Math.max(0.001, (now - lastTime) / 1000));
         lastTime = now;
         elapsed += dt;
-        trailEmitAccum += dt;
-        phraseEmitAccum += dt;
+        trailAccum += dt;
 
-        // Smooth palette color transitions
+        // Smooth palette transitions
         const pal = paletteRef.current;
-        const u = portraitMat.uniforms;
-        u.uC1.value.lerp(new THREE.Color(...pal.c1), Math.min(1, dt * 4));
-        u.uC2.value.lerp(new THREE.Color(...pal.c2), Math.min(1, dt * 4));
-        u.uC3.value.lerp(new THREE.Color(...pal.c3), Math.min(1, dt * 4));
-        u.uC4.value.lerp(new THREE.Color(...pal.c4), Math.min(1, dt * 4));
+        const tu = textMat.uniforms;
+        _tmpColor.setRGB(...pal.c1);
+        tu.uC1.value.lerp(_tmpColor, Math.min(1, dt * 4));
+        auraMat.uniforms.uC1.value.copy(tu.uC1.value);
+        _tmpColor.setRGB(...pal.c2);
+        tu.uC2.value.lerp(_tmpColor, Math.min(1, dt * 4));
+        _tmpColor.setRGB(...pal.c3);
+        tu.uC3.value.lerp(_tmpColor, Math.min(1, dt * 4));
+        auraMat.uniforms.uC3.value.copy(tu.uC3.value);
+        _tmpColor.setRGB(...pal.c4);
+        tu.uC4.value.lerp(_tmpColor, Math.min(1, dt * 4));
 
         // Decay fading trail
         for (let i = 0; i < TRAIL_LEN; i++) {
           if (trailUniforms[i].z > 0) {
-            trailUniforms[i].z = Math.max(0, trailUniforms[i].z - dt * 0.42);
+            trailUniforms[i].z = Math.max(0, trailUniforms[i].z - dt * 0.44);
           }
         }
 
-        // Cinematic intro sequence matching the video flow
-        let filmGlow = 0;
+        // Cinematic opening sequence:
+        // 0..1.7s: Peaceful dark void with single glowing "I love you, Palak."
+        // 1.7..3.8s: Languages spread & sparkle in 3D space
+        // 3.8..7.2s: Smooth zoom-out as thousands of sentences assemble Palak's portrait
+        // 7.2..10.4s: Poetic quote over the completed portrait with soft shimmer sweep
+        // 10.4s+: Fade cleanly into free interaction
+        let revealGlow = 0;
         if (filmActive) {
           filmTime += dt;
-          if (filmTime < 1.9) {
-            // Super tight close-up glowing multilingual letters
-            targetZoom = 0.25;
-            targetRotY = Math.sin(filmTime * 0.65) * 0.06;
-            targetRotX = Math.cos(filmTime * 0.5) * 0.04;
-            spotTarget.set(0.5 + Math.sin(filmTime * 1.1) * 0.14, 0.55 + Math.cos(filmTime * 0.9) * 0.09);
-            spotPowerTarget = 0.95;
-            filmGlow = 0.95;
-          } else if (filmTime < 4.5) {
-            // Smooth dramatic zoom-out unveiling Palak's full 3D portrait
-            const t = (filmTime - 1.9) / 2.6;
-            const eased = 1 - Math.pow(1 - t, 3);
-            targetZoom = THREE.MathUtils.lerp(0.25, 1.0, eased);
-            targetRotY = Math.sin(t * Math.PI) * 0.11;
-            targetRotX = 0;
-            spotPowerTarget = THREE.MathUtils.lerp(0.95, 0.22, eased);
-            filmGlow = THREE.MathUtils.lerp(0.95, 0.0, eased);
-          } else if (filmTime < FILM_DURATION) {
-            // Graceful glowing spotlight visits eyes -> smile -> pendant -> hair -> cheek
-            const p = (filmTime - 4.5) / (FILM_DURATION - 4.5);
-            const sx = 0.49 + Math.sin(p * Math.PI * 2.4) * 0.20;
-            const sy = 0.56 + Math.cos(p * Math.PI * 1.8) * 0.18;
-            spotTarget.set(sx, sy);
-            spotPowerTarget = 0.92;
-            targetZoom = 1.0 - Math.sin(p * Math.PI) * 0.14;
-            targetRotY = (sx - 0.5) * 0.22;
-            targetRotX = -(sy - 0.5) * 0.12;
-            filmTrailTimer += dt;
-            if (filmTrailTimer > 0.09) {
-              filmTrailTimer = 0;
-              pushTrailUv(sx, sy, 0.9);
-              emitGlitterAtUv(sx, sy, 6, 0.16);
-            }
-          } else {
-            filmActive = false;
+          if (filmTime < 1.7) {
+            reportPhase('opening');
+            tu.uAssemble.value = 0.0;
+            targetZoom = 0.42;
+            revealGlow = 0.15;
+          } else if (filmTime < 3.8) {
+            reportPhase('spread');
+            const t = (filmTime - 1.7) / 2.1;
+            tu.uAssemble.value = t * 0.16;
+            targetZoom = THREE.MathUtils.lerp(0.42, 0.72, t);
+            revealGlow = 0.45 * t;
+          } else if (filmTime < 7.2) {
+            reportPhase('assemble');
+            const t = (filmTime - 3.8) / 3.4;
+            const eased = 1 - Math.pow(1 - t, 2.6);
+            tu.uAssemble.value = portraitReady ? 0.16 + eased * 0.84 : Math.min(0.65, 0.16 + eased * 0.5);
+            targetZoom = THREE.MathUtils.lerp(0.72, 1.0, eased);
+            revealGlow = THREE.MathUtils.lerp(0.45, 0.12, eased);
+            spotTarget.set(0.5 + Math.sin(t * Math.PI * 2) * 0.18, 0.52 + Math.cos(t * Math.PI * 1.5) * 0.15);
+            spotPowerTarget = 0.65 * (1 - t * 0.4);
+          } else if (filmTime < 10.4) {
+            reportPhase('quote');
+            tu.uAssemble.value = 1.0;
             targetZoom = 1.0;
-            targetRotX = 0;
-            targetRotY = 0;
-            spotPowerTarget = 0;
+            revealGlow = 0.08 * Math.max(0, 1 - (filmTime - 7.2) / 2.5);
+            spotPowerTarget = 0.0;
+          } else {
+            finishFilm();
           }
         }
 
-        // Exponential damping for silky weight & momentum
-        zoomFactor = THREE.MathUtils.damp(zoomFactor, targetZoom, 4.2, dt);
-        rotY = THREE.MathUtils.damp(rotY, targetRotY, 5.5, dt);
-        rotX = THREE.MathUtils.damp(rotX, targetRotX, 5.5, dt);
-        spotCurrent.x = THREE.MathUtils.damp(spotCurrent.x, spotTarget.x, 12.0, dt);
-        spotCurrent.y = THREE.MathUtils.damp(spotCurrent.y, spotTarget.y, 12.0, dt);
-        spotPowerCurrent = THREE.MathUtils.damp(spotPowerCurrent, spotPowerTarget, 6.2, dt);
+        // Smooth exponential damping
+        zoomFactor = THREE.MathUtils.damp(zoomFactor, targetZoom, 4.8, dt);
+        panX = THREE.MathUtils.damp(panX, targetPanX, 6.2, dt);
+        panY = THREE.MathUtils.damp(panY, targetPanY, 6.2, dt);
+        rotX = THREE.MathUtils.damp(rotX, targetRotX + gyroRotX, 5.4, dt);
+        rotY = THREE.MathUtils.damp(rotY, targetRotY + gyroRotY, 5.4, dt);
+        spotCurrent.x = THREE.MathUtils.damp(spotCurrent.x, spotTarget.x, 14.0, dt);
+        spotCurrent.y = THREE.MathUtils.damp(spotCurrent.y, spotTarget.y, 14.0, dt);
+        spotPowerCurrent = THREE.MathUtils.damp(spotPowerCurrent, spotPowerTarget, 6.5, dt);
+        holdHeartPower = THREE.MathUtils.damp(holdHeartPower, holdHeartTarget, 4.5, dt);
 
-        heroGroup.rotation.y = rotY;
         heroGroup.rotation.x = rotX;
+        heroGroup.rotation.y = rotY;
+        heroGroup.position.x = panX;
+        heroGroup.position.y = panY;
         camera.position.z = fitZ * zoomFactor;
         camera.lookAt(0, 0, 0);
 
-        // Update shader uniforms
-        u.uTime.value = elapsed;
-        u.uSpotUv.value.copy(spotCurrent);
-        u.uSpotPower.value = spotPowerCurrent;
-        u.uFilmGlow.value = THREE.MathUtils.damp(u.uFilmGlow.value, filmGlow, 3.8, dt);
+        tu.uTime.value = elapsed;
+        tu.uSpotUv.value.copy(spotCurrent);
+        tu.uSpotPower.value = spotPowerCurrent;
+        tu.uRevealGlow.value = THREE.MathUtils.damp(tu.uRevealGlow.value, revealGlow, 3.8, dt);
+        tu.uHoldHeartPower.value = holdHeartPower;
 
-        // Fade in 3D floating hero phrase tunnel when zoomed tightly in (just like video!)
-        const zoomTunnelAlpha = THREE.MathUtils.clamp((0.68 - zoomFactor) / 0.34, 0, 1);
-        tunnelSprites.forEach(({ sprite, basePos, phase }) => {
-          const mat = sprite.material as THREE.SpriteMaterial;
-          mat.opacity = zoomTunnelAlpha * (0.55 + 0.35 * Math.sin(elapsed * 1.4 + phase));
-          sprite.position.x = basePos.x + Math.sin(elapsed * 0.45 + phase) * 0.08;
-          sprite.position.y = basePos.y + Math.cos(elapsed * 0.38 + phase) * 0.07;
-        });
-
-        // Update ambient starlight & dynamic burst glitter physics
-        ambMat.uniforms.uTime.value = elapsed;
+        // Update glitter particle pool
+        starMat.uniforms.uTime.value = elapsed;
         for (let i = 0; i < BURST_COUNT; i++) {
           if (bLife[i] > 0) {
             bLife[i] -= dt;
-            const ratio = Math.max(0, bLife[i] / bMaxLife[i]);
+            const r = Math.max(0, bLife[i] / bMax[i]);
             bPos[i * 3] += bVel[i * 3] * dt;
             bPos[i * 3 + 1] += bVel[i * 3 + 1] * dt;
             bPos[i * 3 + 2] += bVel[i * 3 + 2] * dt;
             bVel[i * 3] *= 0.96;
-            bVel[i * 3 + 1] = bVel[i * 3 + 1] * 0.96 + dt * 0.14;
-            bVel[i * 3 + 2] *= 0.96;
-            bAlpha[i] = ratio * ratio;
+            bVel[i * 3 + 1] = bVel[i * 3 + 1] * 0.96 + dt * 0.12;
+            bAlpha[i] = r * r;
           } else {
             bAlpha[i] = 0;
           }
@@ -1003,26 +1512,50 @@ export const LovePortraitScene = forwardRef<LovePortraitSceneHandle, LovePortrai
         (burstGeo.attributes.aColor as THREE.BufferAttribute).needsUpdate = true;
         (burstGeo.attributes.aSize as THREE.BufferAttribute).needsUpdate = true;
 
+        // Update subtle floating hearts
+        heartMat.uniforms.uTime.value = elapsed;
+        for (let i = 0; i < HEART_PARTICLE_COUNT; i++) {
+          if (hLife[i] > 0) {
+            hLife[i] -= dt;
+            const r = Math.max(0, hLife[i] / hMax[i]);
+            hPos[i * 3] += hVel[i * 3] * dt + Math.sin(elapsed * 1.4 + hPhase[i]) * 0.002;
+            hPos[i * 3 + 1] += hVel[i * 3 + 1] * dt;
+            hAlpha[i] = Math.sin(r * Math.PI) * 0.78;
+          } else {
+            hAlpha[i] = 0;
+            // Respawn very occasional ambient floating heart
+            if (i < 10 && Math.random() < dt * 0.25) {
+              hPos[i * 3] = (Math.random() - 0.5) * portraitW * 1.1;
+              hPos[i * 3 + 1] = -portraitH * 0.45;
+              hPos[i * 3 + 2] = 0.25 + Math.random() * 0.6;
+              hVel[i * 3] = (Math.random() - 0.5) * 0.06;
+              hVel[i * 3 + 1] = 0.12 + Math.random() * 0.10;
+              hLife[i] = 5 + Math.random() * 4;
+              hMax[i] = hLife[i];
+            }
+          }
+        }
+        (heartGeo.attributes.position as THREE.BufferAttribute).needsUpdate = true;
+        (heartGeo.attributes.aAlpha as THREE.BufferAttribute).needsUpdate = true;
+        (heartGeo.attributes.aColor as THREE.BufferAttribute).needsUpdate = true;
+        (heartGeo.attributes.aSize as THREE.BufferAttribute).needsUpdate = true;
+
         renderer.render(scene, camera);
 
-        if (isSoftwareGl) {
-          afterDraw(tick);
-        } else {
-          frameId = requestAnimationFrame(tick);
-        }
+        if (isSoftwareGl) afterDraw(tick);
+        else frameId = requestAnimationFrame(tick);
       };
 
-      // Pre-warm shaders once on real GPUs
-      if (!isSoftwareGl) {
-        renderer.compile(scene, camera);
-      }
+      if (!isSoftwareGl) renderer.compile(scene, camera);
       tick();
 
       return () => {
         disposed = true;
+        clearHoldTimers();
         cancelAnimationFrame(frameId);
         clearTimeout(frameId);
         resizeObserver.disconnect();
+        if (gyroListening) window.removeEventListener('deviceorientation', handleOrientation);
         canvas.removeEventListener('pointerdown', handlePointerDown);
         canvas.removeEventListener('pointermove', handlePointerMove);
         canvas.removeEventListener('pointerup', handlePointerUp);
@@ -1030,22 +1563,22 @@ export const LovePortraitScene = forwardRef<LovePortraitSceneHandle, LovePortrai
         canvas.removeEventListener('pointerleave', handlePointerUp);
         canvas.removeEventListener('wheel', handleWheel);
         canvas.removeEventListener('webglcontextlost', handleContextLost);
-        portraitGeo.dispose();
-        portraitMat.dispose();
-        backGeo.dispose();
-        backMat.dispose();
+        baseQuad.dispose();
+        instGeo.dispose();
+        textMat.dispose();
+        auraGeo.dispose();
+        auraMat.dispose();
         ambGeo.dispose();
         burstGeo.dispose();
-        ambMat.dispose();
-        emptyTex.dispose();
-        textAtlas.dispose();
-        if (disposePortrait) disposePortrait();
-        tunnelSprites.forEach(({ sprite }) => sprite.material.dispose());
+        heartGeo.dispose();
+        starMat.dispose();
+        heartMat.dispose();
+        dummyMask.dispose();
+        if (maskTex) maskTex.dispose();
+        phraseAtlas.dispose();
         renderer.dispose();
-        if (canvas.parentElement === container) {
-          container.removeChild(canvas);
-        }
-        controlsApiRef.current = null;
+        if (canvas.parentElement === container) container.removeChild(canvas);
+        apiRef.current = null;
       };
     }, []);
 
@@ -1053,7 +1586,7 @@ export const LovePortraitScene = forwardRef<LovePortraitSceneHandle, LovePortrai
       <div
         ref={mountRef}
         className="absolute inset-0 w-full h-full overflow-hidden bg-[#07050b]"
-        aria-label="Interactive 3D typographic portrait of Palak"
+        aria-label="Interactive 2.5D typography portrait of Palak"
       />
     );
   }

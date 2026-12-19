@@ -5,208 +5,154 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  HotspotHitEvent,
   InteractionMode,
   LovePortraitScene,
   LovePortraitSceneHandle,
+  PickedPhraseEvent,
   SpotEventPayload,
 } from './components/LovePortraitScene';
 import {
-  FloatingPhraseItem,
+  ActivePickedPhrase,
   FloatingPhrasesLayer,
 } from './components/FloatingPhrasesLayer';
+import { IntroOverlay, IntroPhase } from './components/IntroOverlay';
+import { LoveLetterModal } from './components/LoveLetterModal';
 import { ControlDock } from './components/ControlDock';
+import { Canvas2DFallback } from './components/Canvas2DFallback';
 import { LOVE_PHRASES, LovePhrase, PALETTES, PaletteTheme } from './lib/phrases';
+import { LOVE_CONFIG } from './config/loveConfig';
 import { sparkleAudio } from './lib/audio';
 
-const MAX_TRAIL_PHRASES = 10;
-const MAX_PINNED_PHRASES = 12;
+function hexToRgbTuple(hex: string): [number, number, number] {
+  const clean = hex.replace('#', '');
+  const n = parseInt(clean, 16);
+  if (Number.isNaN(n)) return [1, 0.55, 0.78];
+  return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255];
+}
 
 export default function App() {
   const sceneRef = useRef<LovePortraitSceneHandle | null>(null);
-  const phraseIdxRef = useRef(0);
   const uidCounterRef = useRef(1);
-  const fadeTimersRef = useRef<Map<number, number[]>>(new Map());
+  const hotspotTimerRef = useRef<number | null>(null);
 
   const [mode, setMode] = useState<InteractionMode>('bloom');
   const [palette, setPalette] = useState<PaletteTheme>(PALETTES[0]);
   const [audioOn, setAudioOn] = useState(false);
+  const [gyroActive, setGyroActive] = useState(false);
   const [dockCollapsed, setDockCollapsed] = useState(false);
+  const [letterOpen, setLetterOpen] = useState(false);
+  const [webglFailed, setWebglFailed] = useState(false);
   const [hasInteracted, setHasInteracted] = useState(false);
+  const [introPhase, setIntroPhase] = useState<IntroPhase>('opening');
 
-  const [floatingPhrases, setFloatingPhrases] = useState<FloatingPhraseItem[]>([]);
+  const [pickedPhrases, setPickedPhrases] = useState<ActivePickedPhrase[]>([]);
   const [activeWhisper, setActiveWhisper] = useState<{
     phrase: LovePhrase;
     x: number;
     y: number;
   } | null>(null);
-
-  const clearItemTimers = useCallback((uid: number) => {
-    const timers = fadeTimersRef.current.get(uid);
-    if (timers) {
-      timers.forEach((id) => window.clearTimeout(id));
-      fadeTimersRef.current.delete(uid);
-    }
-  }, []);
+  const [hotspotToast, setHotspotToast] = useState<{
+    message: string;
+    accent: 'lavender' | 'rose' | 'gold';
+  } | null>(null);
 
   useEffect(() => {
-    const timersMap = fadeTimersRef.current;
     return () => {
-      timersMap.forEach((ids) => ids.forEach((id) => window.clearTimeout(id)));
-      timersMap.clear();
+      if (hotspotTimerRef.current !== null) window.clearTimeout(hotspotTimerRef.current);
     };
   }, []);
 
-  const pickNextPhrase = useCallback((): LovePhrase => {
-    const p = LOVE_PHRASES[phraseIdxRef.current % LOVE_PHRASES.length];
-    phraseIdxRef.current += 1;
-    return p;
+  const showToast = useCallback((message: string, accent: 'lavender' | 'rose' | 'gold') => {
+    if (hotspotTimerRef.current !== null) window.clearTimeout(hotspotTimerRef.current);
+    setHotspotToast({ message, accent });
+    hotspotTimerRef.current = window.setTimeout(() => {
+      setHotspotToast(null);
+      hotspotTimerRef.current = null;
+    }, 2800);
   }, []);
 
-  const spawnPhraseAt = useCallback(
-    (clientX: number, clientY: number, pinned: boolean, customPhrase?: LovePhrase) => {
-      const phrase = customPhrase ?? pickNextPhrase();
-      const uid = uidCounterRef.current++;
-      const vw = window.innerWidth;
-      const vh = window.innerHeight;
-      const x = Math.max(76, Math.min(vw - 76, clientX));
-      const y = Math.max(66, Math.min(vh - 118, clientY));
-      const rotation = (Math.random() - 0.5) * 14;
-      const scale = pinned ? 1.02 + Math.random() * 0.14 : 0.88 + Math.random() * 0.22;
-
-      const newItem: FloatingPhraseItem = {
-        uid,
-        phrase,
-        x,
-        y,
-        rotation,
-        scale,
-        pinned,
-        fading: false,
-        createdAt: Date.now(),
-      };
-
-      setFloatingPhrases((prev) => {
-        const pinnedItems = prev.filter((it) => it.pinned);
-        const trailItems = prev.filter((it) => !it.pinned);
-
-        if (pinned) {
-          const trimmedPinned =
-            pinnedItems.length >= MAX_PINNED_PHRASES
-              ? pinnedItems.slice(pinnedItems.length - MAX_PINNED_PHRASES + 1)
-              : pinnedItems;
-          return [...trailItems, ...trimmedPinned, newItem];
-        }
-
-        const trimmedTrail =
-          trailItems.length >= MAX_TRAIL_PHRASES
-            ? trailItems.slice(trailItems.length - MAX_TRAIL_PHRASES + 1)
-            : trailItems;
-        return [...pinnedItems, ...trimmedTrail, newItem];
+  const handleSpotMove = useCallback((payload: SpotEventPayload) => {
+    if (payload.isDown) {
+      setActiveWhisper({
+        phrase: payload.nearestPhrase,
+        x: payload.clientX,
+        y: payload.clientY,
       });
-
-      if (!pinned) {
-        const fadeTimer = window.setTimeout(() => {
-          setFloatingPhrases((prev) =>
-            prev.map((it) => (it.uid === uid && !it.pinned ? { ...it, fading: true } : it))
-          );
-        }, 4600);
-        const removeTimer = window.setTimeout(() => {
-          setFloatingPhrases((prev) => prev.filter((it) => !(it.uid === uid && !it.pinned)));
-          fadeTimersRef.current.delete(uid);
-        }, 5800);
-        fadeTimersRef.current.set(uid, [fadeTimer, removeTimer]);
-      }
-
-      sparkleAudio.playSparkle(pinned ? 0.85 : 0.45, phrase.hue);
-      return phrase;
-    },
-    [pickNextPhrase]
-  );
-
-  const handleSpotMove = useCallback(
-    (payload: SpotEventPayload) => {
-      const { clientX, clientY, isDown, spawnPhrase, forcePin } = payload;
-
-      if (spawnPhrase) {
-        const spawned = spawnPhraseAt(clientX, clientY, Boolean(forcePin));
-        setActiveWhisper({ phrase: spawned, x: clientX, y: clientY });
-      } else if (isDown) {
-        setActiveWhisper((prev) =>
-          prev
-            ? { ...prev, x: clientX, y: clientY }
-            : { phrase: LOVE_PHRASES[phraseIdxRef.current % LOVE_PHRASES.length], x: clientX, y: clientY }
-        );
-      }
-    },
-    [spawnPhraseAt]
-  );
+      sparkleAudio.playSparkle(0.38, payload.nearestPhrase.hue);
+    } else {
+      setActiveWhisper(null);
+    }
+  }, []);
 
   const handleSpotEnd = useCallback(() => {
     setActiveWhisper(null);
   }, []);
 
-  const handleMovePhrase = useCallback((uid: number, x: number, y: number) => {
-    setFloatingPhrases((prev) =>
-      prev.map((it) => (it.uid === uid ? { ...it, x, y, fading: false } : it))
-    );
-  }, []);
-
-  const handlePinPhrase = useCallback(
-    (uid: number) => {
-      clearItemTimers(uid);
-      setFloatingPhrases((prev) =>
-        prev.map((it) => (it.uid === uid ? { ...it, pinned: true, fading: false } : it))
-      );
-      sparkleAudio.playSparkle(0.7, Math.random());
-    },
-    [clearItemTimers]
-  );
-
-  const handleRemovePhrase = useCallback(
-    (uid: number) => {
-      clearItemTimers(uid);
-      setFloatingPhrases((prev) => prev.filter((it) => it.uid !== uid));
-    },
-    [clearItemTimers]
-  );
-
-  const handleDragPulse = useCallback((clientX: number, clientY: number) => {
-    sceneRef.current?.pulseAtClient(clientX, clientY, 6);
-  }, []);
-
-  const handleBurst = useCallback(() => {
-    setHasInteracted(true);
-    sceneRef.current?.triggerBurst();
-    sparkleAudio.playBloomChord();
-
-    const vw = window.innerWidth;
-    const vh = window.innerHeight;
-    const points: Array<[number, number]> = [
-      [vw * 0.28, vh * 0.26],
-      [vw * 0.72, vh * 0.30],
-      [vw * 0.50, vh * 0.44],
-      [vw * 0.26, vh * 0.62],
-      [vw * 0.74, vh * 0.60],
-    ];
-    points.forEach(([px, py], i) => {
-      window.setTimeout(() => {
-        spawnPhraseAt(px, py, false);
-      }, i * 110);
+  const handlePickPhrase = useCallback((ev: PickedPhraseEvent) => {
+    const uid = uidCounterRef.current++;
+    setActiveWhisper(null);
+    setPickedPhrases((prev) => {
+      // Keep picked active list focused & silky smooth (release oldest if > 5 active)
+      const trimmed = prev.length >= 5 ? prev.slice(prev.length - 4) : prev;
+      return [
+        ...trimmed,
+        {
+          uid,
+          instanceId: ev.instanceId,
+          phrase: ev.phrase,
+          originX: ev.originClientX,
+          originY: ev.originClientY,
+          x: ev.currentClientX,
+          y: ev.currentClientY,
+          vx: 0,
+          vy: 0,
+          dragging: false,
+          returning: false,
+          releasedAt: performance.now(),
+        },
+      ];
     });
-  }, [spawnPhraseAt]);
+    sparkleAudio.playSparkle(0.8, ev.phrase.hue);
+  }, []);
+
+  const handleReturnComplete = useCallback((uid: number, instanceId: number) => {
+    sceneRef.current?.releaseHiddenInstance(instanceId);
+    setPickedPhrases((prev) => prev.filter((it) => it.uid !== uid));
+  }, []);
+
+  const handleDragPulse = useCallback((clientX: number, clientY: number, colorHex: string) => {
+    sceneRef.current?.pulseAtClient(clientX, clientY, 6, hexToRgbTuple(colorHex));
+  }, []);
+
+  const handleHotspotHit = useCallback(
+    (ev: HotspotHitEvent) => {
+      showToast(ev.message, ev.accent);
+      sparkleAudio.playBloomChord();
+    },
+    [showToast]
+  );
+
+  const handleHoldHeart = useCallback(() => {
+    showToast('Every heartbeat says your name, Palak.', 'rose');
+    sparkleAudio.playBloomChord();
+  }, [showToast]);
 
   const handleReplay = useCallback(() => {
-    setFloatingPhrases([]);
-    fadeTimersRef.current.forEach((ids) => ids.forEach((id) => window.clearTimeout(id)));
-    fadeTimersRef.current.clear();
+    setPickedPhrases([]);
+    setHotspotToast(null);
     sceneRef.current?.replayFilm();
     sparkleAudio.playBloomChord();
   }, []);
 
-  const handleClearPhrases = useCallback(() => {
-    fadeTimersRef.current.forEach((ids) => ids.forEach((id) => window.clearTimeout(id)));
-    fadeTimersRef.current.clear();
-    setFloatingPhrases([]);
+  const handleSkipIntro = useCallback(() => {
+    sceneRef.current?.skipFilm();
+  }, []);
+
+  const handleReset = useCallback(() => {
+    setPickedPhrases([]);
+    setActiveWhisper(null);
+    sceneRef.current?.resetView();
   }, []);
 
   const handleToggleAudio = useCallback(() => {
@@ -218,109 +164,164 @@ export default function App() {
     });
   }, []);
 
-  // Keyboard shortcut 'H' to toggle cinema/zen mode on desktop
+  const handleEnableGyro = useCallback(async () => {
+    const res = await sceneRef.current?.requestGyro();
+    if (res === 'granted') {
+      setGyroActive(true);
+      showToast('Gentle tilt parallax enabled.', 'lavender');
+    } else if (res === 'denied') {
+      showToast('Tilt permission declined.', 'lavender');
+    } else {
+      showToast('Tilt sensor unavailable on this device.', 'lavender');
+    }
+  }, [showToast]);
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'h' || e.key === 'H') {
-        setDockCollapsed((prev) => !prev);
-      }
+      if (e.key === 'h' || e.key === 'H') setDockCollapsed((p) => !p);
+      if (e.key === 'Escape') setLetterOpen(false);
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, []);
 
-  // Clamp floating whisper safely inside screen bounds
+  const isIntroRunning = introPhase !== 'done';
   const whisperLeft = activeWhisper
-    ? Math.max(92, Math.min(window.innerWidth - 92, activeWhisper.x))
+    ? Math.max(100, Math.min(window.innerWidth - 100, activeWhisper.x))
     : 0;
-  const whisperTop = activeWhisper
-    ? Math.max(76, activeWhisper.y - 54)
-    : 0;
+  const whisperTop = activeWhisper ? Math.max(82, activeWhisper.y - 52) : 0;
 
   return (
     <main className="relative h-[100dvh] w-full overflow-hidden bg-[#07050b] text-white">
-      {/* Full-viewport interactive 3D sculpted portrait scene */}
-      <LovePortraitScene
-        ref={sceneRef}
-        mode={mode}
-        palette={palette}
-        onSpotMove={handleSpotMove}
-        onSpotEnd={handleSpotEnd}
-        onFirstInteract={() => setHasInteracted(true)}
-      />
+      {/* Main artwork: pure typography 2.5D portrait (with Canvas 2D fallback if WebGL fails) */}
+      {webglFailed ? (
+        <Canvas2DFallback />
+      ) : (
+        <LovePortraitScene
+          ref={sceneRef}
+          mode={mode}
+          palette={palette}
+          onSpotMove={handleSpotMove}
+          onSpotEnd={handleSpotEnd}
+          onPickPhrase={handlePickPhrase}
+          onHotspotHit={handleHotspotHit}
+          onHoldHeart={handleHoldHeart}
+          onIntroPhase={setIntroPhase}
+          onWebGLUnavailable={() => setWebglFailed(true)}
+          onFirstInteract={() => setHasInteracted(true)}
+        />
+      )}
 
-      {/* Soft top contrast scrim */}
+      {/* Subtle top scrim keeping header crisp */}
       <div
         aria-hidden="true"
         className="pointer-events-none fixed top-0 left-0 right-0 z-10 h-20 bg-gradient-to-b from-[#07050b]/85 via-[#07050b]/35 to-transparent"
       />
 
-      {/* Minimal single-line editorial header */}
+      {/* Minimal unobtrusive header */}
       <header className="pointer-events-none fixed top-0 left-0 right-0 z-30 flex items-baseline justify-between px-5 pt-safe">
         <h1 className="font-display text-[26px] sm:text-[30px] font-medium italic tracking-[0.01em] text-white/95 whitespace-nowrap shrink-0">
-          For Palak
+          {LOVE_CONFIG.shortTitle}
         </h1>
-        <p className="text-[11px] font-medium tracking-[0.06em] text-white/60 whitespace-nowrap shrink-0 tabular-nums">
+        <p className="text-[11px] font-medium tracking-[0.05em] text-white/60 whitespace-nowrap shrink-0 tabular-nums">
           {LOVE_PHRASES.length} languages
         </p>
       </header>
 
-      {/* Draggable, blooming, glittering multilingual phrases */}
+      {/* Cinematic opening sequence overlay */}
+      <IntroOverlay phase={introPhase} onSkip={handleSkipIntro} />
+
+      {/* Picked-up spring-physics draggable multilingual love messages */}
       <FloatingPhrasesLayer
-        items={floatingPhrases}
+        items={pickedPhrases}
         palette={palette}
-        onMoveItem={handleMovePhrase}
-        onPinItem={handlePinPhrase}
-        onRemoveItem={handleRemovePhrase}
+        onUpdateItems={setPickedPhrases}
+        onReturnComplete={handleReturnComplete}
         onDragPulse={handleDragPulse}
       />
 
-      {/* Live finger-following whisper showing current blooming language */}
-      {activeWhisper && (
+      {/* Live finger-following whisper showing nearest phrase language & translation */}
+      {activeWhisper && !isIntroRunning && (
         <div
           aria-hidden="true"
-          className="pointer-events-none fixed z-30 -translate-x-1/2 -translate-y-full px-3 py-1 text-center transition-opacity duration-150"
+          className="pointer-events-none fixed z-30 -translate-x-1/2 -translate-y-full px-3 py-1 text-center"
           style={{
             left: `${whisperLeft}px`,
-            top: `${Math.max(82, whisperTop - 16)}px`,
-            filter: `drop-shadow(0 0 12px ${palette.glowRgba}) drop-shadow(0 2px 10px rgba(0,0,0,0.9))`,
+            top: `${whisperTop}px`,
+            filter: `drop-shadow(0 0 12px ${activeWhisper.phrase.colorHex}) drop-shadow(0 2px 10px rgba(0,0,0,0.92))`,
           }}
         >
-          <span className="block whitespace-nowrap text-[11px] font-medium tracking-[0.04em] text-white/85">
+          <span
+            dir={activeWhisper.phrase.rtl ? 'rtl' : 'ltr'}
+            className="block whitespace-nowrap font-multilang text-[18px] font-semibold leading-tight"
+            style={{ color: activeWhisper.phrase.colorHex }}
+          >
+            {activeWhisper.phrase.text}
+          </span>
+          <span className="block whitespace-nowrap text-[10px] font-medium tracking-[0.06em] text-white/80">
             {activeWhisper.phrase.lang}
           </span>
         </div>
       )}
 
-      {/* Subtle one-line interaction hint that fades quietly after first touch */}
-      {!hasInteracted && (
+      {/* Hidden hotspot / hold-to-heart poetic whisper toast */}
+      {hotspotToast && (
+        <div
+          aria-live="polite"
+          className="pointer-events-none fixed left-0 right-0 top-16 z-30 flex justify-center px-6 phrase-bloom"
+        >
+          <p
+            className={`text-center font-display text-[20px] italic tracking-[0.01em] ${
+              hotspotToast.accent === 'gold'
+                ? 'text-[#ffe099]'
+                : hotspotToast.accent === 'rose'
+                ? 'text-[#ffbad8]'
+                : 'text-[#e3c8ff]'
+            }`}
+            style={{
+              textShadow: '0 2px 16px rgba(5, 3, 10, 0.95), 0 0 12px rgba(255,140,190,0.35)',
+            }}
+          >
+            {hotspotToast.message}
+          </p>
+        </div>
+      )}
+
+      {/* Subtle one-line interaction hint after intro finishes */}
+      {!isIntroRunning && !hasInteracted && (
         <div
           aria-hidden="true"
           className={`pointer-events-none fixed left-0 right-0 z-20 flex justify-center px-6 transition-opacity duration-500 ${
             dockCollapsed ? 'bottom-16' : 'bottom-[138px]'
           }`}
         >
-          <p className="text-center text-[12px] font-medium tracking-[0.02em] text-white/72">
-            Drag anywhere to bloom · Drag any phrase to move
+          <p className="text-center text-[12px] font-medium tracking-[0.02em] text-white/70">
+            Drag to bloom · Long-press a phrase to carry it
           </p>
         </div>
       )}
 
-      {/* Unified collapsible bottom dock */}
-      <ControlDock
-        mode={mode}
-        onModeChange={setMode}
-        palette={palette}
-        onPaletteChange={setPalette}
-        audioOn={audioOn}
-        onToggleAudio={handleToggleAudio}
-        onReplay={handleReplay}
-        onBurst={handleBurst}
-        onClearPhrases={handleClearPhrases}
-        phraseCount={floatingPhrases.length}
-        collapsed={dockCollapsed}
-        onToggleCollapse={() => setDockCollapsed((prev) => !prev)}
-      />
+      {/* Personal love letter modal */}
+      <LoveLetterModal open={letterOpen} onClose={() => setLetterOpen(false)} />
+
+      {/* Minimal collapsible bottom dock (hidden gracefully during opening animation) */}
+      {!isIntroRunning && (
+        <ControlDock
+          mode={mode}
+          onModeChange={setMode}
+          palette={palette}
+          onPaletteChange={setPalette}
+          audioOn={audioOn}
+          onToggleAudio={handleToggleAudio}
+          onOpenLetter={() => setLetterOpen(true)}
+          onReplay={handleReplay}
+          onReset={handleReset}
+          onEnableGyro={handleEnableGyro}
+          gyroActive={gyroActive}
+          collapsed={dockCollapsed}
+          onToggleCollapse={() => setDockCollapsed((p) => !p)}
+        />
+      )}
     </main>
   );
 }
