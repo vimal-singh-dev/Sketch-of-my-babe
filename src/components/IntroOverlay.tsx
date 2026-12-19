@@ -1,27 +1,48 @@
 import { LOVE_CONFIG } from '../config/loveConfig';
 
-export type IntroPhase = 'opening' | 'spread' | 'assemble' | 'quote' | 'done';
+export type IntroPhase = 'waiting' | 'opening' | 'build' | 'quote' | 'done';
 
 interface IntroOverlayProps {
   phase: IntroPhase;
+  onStart: () => void;
   onSkip: () => void;
 }
 
-const SPREAD_ECHOES = [
-  { text: 'मैं तुमसे प्यार करता हूँ, पलक।', top: '28%', left: '22%', delay: '0ms', color: '#ffd58f' },
-  { text: "Je t'aime, Palak.", top: '22%', left: '72%', delay: '220ms', color: '#d7a8ff' },
-  { text: '愛してる、Palak。', top: '66%', left: '26%', delay: '420ms', color: '#ff9cc4' },
-  { text: '사랑해, Palak.', top: '70%', left: '74%', delay: '600ms', color: '#ffb8e0' },
-  { text: 'أحبك يا Palak.', top: '42%', left: '18%', delay: '780ms', color: '#ffe0a6' },
-  { text: 'त्वां प्रेमामि, पलक।', top: '56%', left: '76%', delay: '960ms', color: '#ffc2d8' },
-];
-
-export function IntroOverlay({ phase, onSkip }: IntroOverlayProps) {
+export function IntroOverlay({ phase, onStart, onSkip }: IntroOverlayProps) {
   if (phase === 'done') return null;
+
+  // Complete blank calm page with ONLY "My Love, it's for you" and the Open button
+  if (phase === 'waiting') {
+    return (
+      <div className="fixed inset-0 z-40 flex flex-col items-center justify-center bg-[#07050b] px-6 text-center">
+        <div className="flex flex-col items-center gap-7 phrase-bloom">
+          <h1
+            className="font-display text-[36px] sm:text-[46px] font-medium italic leading-[1.18] tracking-[0.01em] text-white/95 text-balance"
+            style={{
+              textShadow: '0 0 28px rgba(255, 146, 194, 0.34)',
+            }}
+          >
+            My Love, it&apos;s for you
+          </h1>
+
+          <button
+            type="button"
+            onClick={onStart}
+            className="min-h-[48px] rounded-full border border-white/25 bg-white/[0.08] px-10 text-[14px] font-medium tracking-[0.06em] text-white transition-all duration-200 hover:border-[#ffb6d6]/60 hover:bg-[#ff75b2]/18 active:scale-95"
+            style={{
+              boxShadow: '0 0 32px rgba(255, 118, 174, 0.22)',
+            }}
+          >
+            Open
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="pointer-events-none fixed inset-0 z-30 flex flex-col items-center justify-center px-6 text-center">
-      {/* Beat 1: Single small glowing sentence */}
+      {/* Beat 1: Soft first sentence right as the music begins */}
       {phase === 'opening' && (
         <div className="phrase-bloom">
           <p
@@ -35,30 +56,9 @@ export function IntroOverlay({ phase, onSkip }: IntroOverlayProps) {
         </div>
       )}
 
-      {/* Beat 2: Gradually introduce multiple languages gently floating & spreading */}
-      {phase === 'spread' && (
-        <div className="absolute inset-0">
-          {SPREAD_ECHOES.map((e) => (
-            <span
-              key={e.text}
-              className="phrase-bloom absolute -translate-x-1/2 -translate-y-1/2 whitespace-nowrap font-multilang text-[18px] sm:text-[22px] font-medium"
-              style={{
-                top: e.top,
-                left: e.left,
-                color: e.color,
-                animationDelay: e.delay,
-                textShadow: `0 0 18px ${e.color}`,
-              }}
-            >
-              {e.text}
-            </span>
-          ))}
-        </div>
-      )}
-
-      {/* Beat 4: Subtle poetic closing quote over the freshly revealed typography portrait */}
+      {/* Beat 3: Subtle poetic closing quote over the newly constructed portrait */}
       {phase === 'quote' && (
-        <div className="fixed inset-x-0 bottom-28 flex justify-center px-7 phrase-bloom">
+        <div className="fixed inset-x-0 bottom-24 flex justify-center px-7 phrase-bloom">
           <p
             className="max-w-[360px] text-balance font-display text-[21px] sm:text-[24px] italic leading-[1.45] text-white/95"
             style={{
@@ -70,13 +70,13 @@ export function IntroOverlay({ phase, onSkip }: IntroOverlayProps) {
         </div>
       )}
 
-      {/* Graceful unobtrusive Skip button */}
+      {/* Subtle Skip button while portrait constructs bit by bit */}
       <button
         type="button"
         onClick={onSkip}
-        className="pointer-events-auto fixed bottom-8 right-5 min-h-[44px] rounded-full px-4 text-[12px] font-medium tracking-[0.04em] text-white/70 transition-colors hover:text-white active:scale-95"
+        className="pointer-events-auto fixed bottom-8 right-5 min-h-[44px] rounded-full px-4 text-[12px] font-medium tracking-[0.04em] text-white/65 transition-colors hover:text-white active:scale-95"
       >
-        Skip intro
+        Skip
       </button>
     </div>
   );

@@ -34,6 +34,7 @@ export interface HotspotHitEvent {
 }
 
 export interface LovePortraitSceneHandle {
+  startReveal: () => void;
   replayFilm: () => void;
   skipFilm: () => void;
   triggerBurst: () => void;
@@ -51,7 +52,7 @@ interface LovePortraitSceneProps {
   onPickPhrase?: (event: PickedPhraseEvent) => void;
   onHotspotHit?: (event: HotspotHitEvent) => void;
   onHoldHeart?: (clientX: number, clientY: number) => void;
-  onIntroPhase?: (phase: 'opening' | 'spread' | 'assemble' | 'quote' | 'done') => void;
+  onIntroPhase?: (phase: 'waiting' | 'opening' | 'build' | 'quote' | 'done') => void;
   onWebGLUnavailable?: () => void;
   onFirstInteract?: () => void;
 }
@@ -100,16 +101,24 @@ const INSTANCED_VERTEX = /* glsl */ `
   varying float vSeed;
   varying float vHidden;
   varying float vSpotCore;
-  varying float vEdgeFade;
+  varying float vBirth;
+  varying float vBirthFlash;
 
   void main() {
     vSeed = aSeed;
     vHidden = abs(aIndex - uHiddenIdx) < 0.5 ? 1.0 : 0.0;
 
-    // Staggered smooth assembly timing so phrases glide organically into Palak's likeness
-    float localStart = aSeed * 0.32;
-    float localT = clamp((uAssemble - localStart) / 0.68, 0.0, 1.0);
+    // Bit-by-bit radial construction radiating softly outward from Palak's eyes & smile
+    vec2 centerDiff = (aPortraitUv - vec2(0.52, 0.56)) * vec2(uAspect, 1.0);
+    float radOrder = clamp(length(centerDiff) * 1.18, 0.0, 1.0);
+    // Mix radial center-out order with subtle organic sparkle jitter so phrases arrive piece by piece
+    float spawnAt = radOrder * 0.68 + aSeed * 0.24;
+    float localT = clamp((uAssemble - spawnAt) / 0.14, 0.0, 1.0);
     float ease = 1.0 - pow(1.0 - localT, 3.0);
+
+    // Warm rose-gold flash precisely as each phrase lands into the portrait
+    vBirth = ease;
+    vBirthFlash = smoothstep(0.0, 0.35, localT) * (1.0 - smoothstep(0.42, 1.0, localT));
 
     // Distance to active finger illumination field
     vec2 sDiff = aPortraitUv - uSpotUv;
@@ -138,11 +147,11 @@ const INSTANCED_VERTEX = /* glsl */ `
 
     vBloom = clamp(trailE, 0.0, 1.0);
     vSpotCore = spotCore;
-    vEdgeFade = ease;
 
-    // Expand, float gently, lift forward in Z, and subtly rotate when illuminated by Palak's finger
-    float expand = 1.0 + vBloom * 0.58 + spotCore * 0.32 + (1.0 - ease) * 1.45;
-    float rotAngle = (vBloom * sin(uTime * 2.8 + aSeed * 25.0) * 0.09) + (1.0 - ease) * (aSeed - 0.5) * 0.45;
+    // Gentle scale pop when each bit arrives + expand under Palak's finger
+    float arriveScale = 0.62 + ease * 0.38 + vBirthFlash * 0.52;
+    float expand = arriveScale * (1.0 + vBloom * 0.58 + spotCore * 0.32);
+    float rotAngle = (vBloom * sin(uTime * 2.8 + aSeed * 25.0) * 0.09) + (1.0 - ease) * (aSeed - 0.5) * 0.5;
     float ca = cos(rotAngle);
     float sa = sin(rotAngle);
 
@@ -152,34 +161,32 @@ const INSTANCED_VERTEX = /* glsl */ `
     // Compute exact cell UV inside the shared 7x8 multilingual phrase atlas (zero word clipping)
     vec2 cellOrigin = vec2(aCell.x / ${ATLAS_COLS}.0, aCell.y / ${ATLAS_ROWS}.0);
     vec2 cellSize = vec2(1.0 / ${ATLAS_COLS}.0, 1.0 / ${ATLAS_ROWS}.0);
-    // Tiny inset avoids neighbor cell mip bleed
     vec2 padUv = mix(vec2(0.01, 0.05), vec2(0.99, 0.95), uv);
     vAtlasUv = cellOrigin + padUv * cellSize;
 
     // Compute sub-pixel portrait UV so letters follow Palak's exact contours
     vPortraitUv = clamp(aPortraitUv + (rotQuad / vec2(3.6, 5.7)), 0.0, 1.0);
 
-    // Assemble from scattered 3D floating field to Palak's 2.5D relief portrait
+    // Fly in gently from soft 3D depth as each piece constructs the portrait
     float breathZ = sin(uTime * 0.9 + aPortraitUv.y * 2.8 + aSeed * 6.0) * 0.014;
     float rippleZ = sin(sDist * 30.0 - uTime * 6.0) * exp(-sDist * 8.0) * uSpotPower * 0.04;
-    vec3 targetPos = aOffset + vec3(0.0, 0.0, breathZ + vBloom * 0.24 + spotCore * 0.14 + rippleZ);
+    vec3 targetPos = aOffset + vec3(0.0, 0.0, breathZ + vBloom * 0.24 + spotCore * 0.14 + rippleZ + vBirthFlash * 0.22);
 
-    // Outward gentle bloom wave pushing neighbor phrases slightly aside around finger center
     if (sDist > 0.002 && uSpotPower > 0.01) {
       vec2 pushDir = normalize(sDiff + vec2(0.0001));
       targetPos.xy += vec2(pushDir.x / uAspect, pushDir.y) * spotField * 0.045;
     }
 
-    vec3 driftScatter = aScatter + vec3(
-      sin(uTime * 0.45 + aSeed * 12.0) * 0.18,
-      cos(uTime * 0.38 + aSeed * 14.0) * 0.15,
-      sin(uTime * 0.55 + aSeed * 10.0) * 0.12
-    );
-
-    vec3 worldCenter = mix(driftScatter, targetPos, ease);
+    vec3 spawnPos = aOffset + vec3((aSeed - 0.5) * 0.35, (fract(aSeed * 7.3) - 0.5) * 0.35, 1.15 + aSeed * 0.85);
+    vec3 worldCenter = mix(spawnPos, targetPos, ease);
     vec3 finalPos = worldCenter + vec3(rotQuad, 0.0);
 
-    gl_Position = projectionMatrix * modelViewMatrix * vec4(finalPos, 1.0);
+    // Completely hide un-constructed pieces while blank or before their turn arrives
+    if (localT <= 0.001) {
+      gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    } else {
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(finalPos, 1.0);
+    }
   }
 `;
 
@@ -199,7 +206,8 @@ const INSTANCED_FRAGMENT = /* glsl */ `
   varying float vSeed;
   varying float vHidden;
   varying float vSpotCore;
-  varying float vEdgeFade;
+  varying float vBirth;
+  varying float vBirthFlash;
 
   vec3 samplePalette(float t) {
     float s = fract(t) * 4.0;
@@ -210,7 +218,7 @@ const INSTANCED_FRAGMENT = /* glsl */ `
   }
 
   void main() {
-    if (vHidden > 0.5) discard;
+    if (vHidden > 0.5 || vBirth <= 0.01) discard;
 
     // Sample crisp letter ink alpha strictly from the multilingual phrase atlas
     float glyphAlpha = texture2D(uAtlasTex, vAtlasUv).a;
@@ -226,8 +234,7 @@ const INSTANCED_FRAGMENT = /* glsl */ `
     float portraitTone = pow(max(0.0001, clamp(lum * vig, 0.0, 1.0)), 0.90);
     float contourBoost = smoothstep(0.18, 0.72, edge) * vig * 0.42;
 
-    // During intro scatter phase, show glowing softly floating phrases before they form the portrait
-    float monoBrightness = mix(0.65, 0.06 + portraitTone * 1.18 + contourBoost, vEdgeFade);
+    float monoBrightness = 0.06 + portraitTone * 1.18 + contourBoost;
     vec3 monoCol = vec3(0.95, 0.93, 0.98) * monoBrightness;
 
     // Delicate ambient pearl/rose shimmer wave sweeping slowly over highlights
@@ -238,20 +245,19 @@ const INSTANCED_FRAGMENT = /* glsl */ `
     // Rapid twinkling diamond sparkles on letters
     float twinkle = pow(max(0.0001, 0.5 + 0.5 * sin(uTime * (4.2 + vSeed * 7.5) + vSeed * 62.8)), 10.0);
 
-    // Radiant rose-pink, champagne-gold, soft lavender & white bloom under finger / trail / intro
-    float colorMask = clamp(vBloom + uRevealGlow * 0.55 + (1.0 - vEdgeFade) * 0.85, 0.0, 1.0);
+    // Radiant rose-pink, champagne-gold, soft lavender & white bloom under finger OR bit-by-bit arrival flash
+    float colorMask = clamp(vBloom + vBirthFlash * 1.25 + uRevealGlow * 0.3, 0.0, 1.0);
     float huePhase = vSeed + uTime * 0.09 + vPortraitUv.y * 0.35 + vPortraitUv.x * 0.20;
     vec3 bloomHue = samplePalette(huePhase);
     vec3 whiteHot = vec3(1.0, 0.98, 0.99);
 
-    vec3 litCol = mix(bloomHue, whiteHot, clamp(vSpotCore * 0.52 + twinkle * 0.48, 0.0, 0.82));
-    litCol *= (0.86 + portraitTone * 0.48 + vBloom * 0.62);
+    vec3 litCol = mix(bloomHue, whiteHot, clamp(vSpotCore * 0.52 + vBirthFlash * 0.55 + twinkle * 0.45, 0.0, 0.88));
+    litCol *= (0.86 + portraitTone * 0.48 + vBloom * 0.62 + vBirthFlash * 0.85);
 
     vec3 finalCol = mix(monoCol, litCol, colorMask);
-    finalCol += mix(whiteHot, bloomHue, 0.4) * twinkle * (0.20 * vig + vBloom * 1.35);
+    finalCol += mix(whiteHot, bloomHue, 0.4) * twinkle * (0.20 * vig + vBloom * 1.35 + vBirthFlash * 0.9);
 
-    // Boost ink visibility delicately in bright highlights & under finger bloom
-    float outAlpha = glyphAlpha * clamp(mix(0.75, 0.14 + portraitTone * 0.88 + contourBoost * 0.45, vEdgeFade) + colorMask * 0.65, 0.0, 1.0);
+    float outAlpha = glyphAlpha * vBirth * clamp(0.14 + portraitTone * 0.88 + contourBoost * 0.45 + colorMask * 0.65, 0.0, 1.0);
 
     gl_FragColor = vec4(finalCol, outAlpha);
   }
@@ -366,6 +372,7 @@ export const LovePortraitScene = forwardRef<LovePortraitSceneHandle, LovePortrai
     };
 
     useImperativeHandle(ref, () => ({
+      startReveal: () => apiRef.current?.startReveal(),
       replayFilm: () => apiRef.current?.replayFilm(),
       skipFilm: () => apiRef.current?.skipFilm(),
       triggerBurst: () => apiRef.current?.triggerBurst(),
@@ -519,7 +526,7 @@ export const LovePortraitScene = forwardRef<LovePortraitSceneHandle, LovePortrai
           uAtlasTex: { value: phraseAtlas.texture },
           uMaskTex: { value: dummyMask },
           uTime: { value: 0 },
-          uAssemble: { value: prefersReducedMotion ? 1.0 : 0.0 },
+          uAssemble: { value: 0.0 },
           uAspect: { value: aspect },
           uHiddenIdx: { value: -1 },
           uSpotUv: { value: new THREE.Vector2(0.5, 0.54) },
@@ -926,8 +933,8 @@ export const LovePortraitScene = forwardRef<LovePortraitSceneHandle, LovePortrai
       }
 
       // Camera, pan, zoom, parallax & gyro state
-      let zoomFactor = prefersReducedMotion ? 1.0 : 0.34;
-      let targetZoom = prefersReducedMotion ? 1.0 : 0.34;
+      let zoomFactor = 1.0;
+      let targetZoom = 1.0;
       let panX = 0;
       let panY = 0;
       let targetPanX = 0;
@@ -946,10 +953,12 @@ export const LovePortraitScene = forwardRef<LovePortraitSceneHandle, LovePortrai
       let holdHeartPower = 0;
       let holdHeartTarget = 0;
 
-      // Cinematic intro state machine (matching exact 8-beat emotional opening!)
-      let filmActive = !prefersReducedMotion;
+      // Start completely blank ('waiting') until Palak clicks Open
+      let started = false;
+      let filmActive = false;
       let filmTime = 0;
-      let lastReportedPhase: 'opening' | 'spread' | 'assemble' | 'quote' | 'done' = prefersReducedMotion ? 'done' : 'opening';
+      let buildSparkTimer = 0;
+      let lastReportedPhase: 'waiting' | 'opening' | 'build' | 'quote' | 'done' = 'waiting';
       cbRef.current.onIntroPhase?.(lastReportedPhase);
 
       const reportPhase = (p: typeof lastReportedPhase) => {
@@ -968,8 +977,9 @@ export const LovePortraitScene = forwardRef<LovePortraitSceneHandle, LovePortrai
       };
 
       const finishFilm = () => {
+        started = true;
         filmActive = false;
-        textMat.uniforms.uAssemble.value = 1.0;
+        textMat.uniforms.uAssemble.value = 1.15;
         textMat.uniforms.uRevealGlow.value = 0.0;
         targetZoom = 1.0;
         targetPanX = 0;
@@ -1284,18 +1294,42 @@ export const LovePortraitScene = forwardRef<LovePortraitSceneHandle, LovePortrai
 
       // Expose imperative methods
       apiRef.current = {
-        replayFilm: () => {
+        startReveal: () => {
+          started = true;
+          if (prefersReducedMotion) {
+            finishFilm();
+            return;
+          }
           filmActive = true;
           filmTime = 0;
+          buildSparkTimer = 0;
           targetPanX = 0;
           targetPanY = 0;
           targetRotX = 0;
           targetRotY = 0;
-          targetZoom = 0.36;
+          targetZoom = 1.06;
+          textMat.uniforms.uAssemble.value = 0;
+          reportPhase('opening');
+        },
+        replayFilm: () => {
+          started = true;
+          if (prefersReducedMotion) {
+            finishFilm();
+            return;
+          }
+          filmActive = true;
+          filmTime = 0;
+          buildSparkTimer = 0;
+          targetPanX = 0;
+          targetPanY = 0;
+          targetRotX = 0;
+          targetRotY = 0;
+          targetZoom = 1.06;
           textMat.uniforms.uAssemble.value = 0;
           reportPhase('opening');
         },
         skipFilm: () => {
+          started = true;
           finishFilm();
         },
         triggerBurst: () => {
@@ -1427,40 +1461,51 @@ export const LovePortraitScene = forwardRef<LovePortraitSceneHandle, LovePortrai
           }
         }
 
-        // Cinematic opening sequence:
-        // 0..1.7s: Peaceful dark void with single glowing "I love you, Palak."
-        // 1.7..3.8s: Languages spread & sparkle in 3D space
-        // 3.8..7.2s: Smooth zoom-out as thousands of sentences assemble Palak's portrait
-        // 7.2..10.4s: Poetic quote over the completed portrait with soft shimmer sweep
-        // 10.4s+: Fade cleanly into free interaction
+        // Bit-by-bit portrait construction after clicking "Open":
+        // 0..1.5s: Gentle first sentence "I love you, Palak." over quiet dark canvas
+        // 1.5..9.8s: Portrait constructs bit by bit outward from eyes & smile with golden-rose arrival sparks
+        // 9.8..13.0s: Poetic quote over the freshly revealed portrait
+        // 13.0s+: Smooth handoff to full interactive canvas
         let revealGlow = 0;
-        if (filmActive) {
+        ambPoints.visible = started;
+        heartPoints.visible = started;
+        auraPlane.visible = started;
+
+        if (!started) {
+          tu.uAssemble.value = 0.0;
+          spotPowerTarget = 0.0;
+        } else if (filmActive) {
           filmTime += dt;
-          if (filmTime < 1.7) {
+          if (filmTime < 1.5) {
             reportPhase('opening');
             tu.uAssemble.value = 0.0;
-            targetZoom = 0.42;
-            revealGlow = 0.15;
-          } else if (filmTime < 3.8) {
-            reportPhase('spread');
-            const t = (filmTime - 1.7) / 2.1;
-            tu.uAssemble.value = t * 0.16;
-            targetZoom = THREE.MathUtils.lerp(0.42, 0.72, t);
-            revealGlow = 0.45 * t;
-          } else if (filmTime < 7.2) {
-            reportPhase('assemble');
-            const t = (filmTime - 3.8) / 3.4;
-            const eased = 1 - Math.pow(1 - t, 2.6);
-            tu.uAssemble.value = portraitReady ? 0.16 + eased * 0.84 : Math.min(0.65, 0.16 + eased * 0.5);
-            targetZoom = THREE.MathUtils.lerp(0.72, 1.0, eased);
-            revealGlow = THREE.MathUtils.lerp(0.45, 0.12, eased);
-            spotTarget.set(0.5 + Math.sin(t * Math.PI * 2) * 0.18, 0.52 + Math.cos(t * Math.PI * 1.5) * 0.15);
-            spotPowerTarget = 0.65 * (1 - t * 0.4);
-          } else if (filmTime < 10.4) {
+            targetZoom = 1.06;
+            revealGlow = 0.1;
+          } else if (filmTime < 9.8) {
+            reportPhase('build');
+            const t = (filmTime - 1.5) / 8.3;
+            const eased = t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
+            const progress = portraitReady ? eased * 1.12 : Math.min(0.45, eased * 0.65);
+            tu.uAssemble.value = progress;
+            targetZoom = THREE.MathUtils.lerp(1.06, 1.0, eased);
+            revealGlow = 0.12 * (1 - eased);
+
+            // Soft shimmering dust sparkling along the expanding construction frontier
+            buildSparkTimer += dt;
+            if (buildSparkTimer > 0.085) {
+              buildSparkTimer = 0;
+              const ringR = Math.min(0.62, eased * 0.68);
+              const ang = Math.random() * Math.PI * 2;
+              const su = THREE.MathUtils.clamp(0.52 + (Math.cos(ang) * ringR) / aspect * 0.85, 0.05, 0.95);
+              const sv = THREE.MathUtils.clamp(0.56 + Math.sin(ang) * ringR * 0.85, 0.05, 0.95);
+              emitGlitterAtUv(su, sv, 6, 0.14);
+              if (Math.random() < 0.25) emitHeartAtUv(su, sv);
+            }
+          } else if (filmTime < 13.0) {
             reportPhase('quote');
-            tu.uAssemble.value = 1.0;
+            tu.uAssemble.value = 1.15;
             targetZoom = 1.0;
-            revealGlow = 0.08 * Math.max(0, 1 - (filmTime - 7.2) / 2.5);
+            revealGlow = 0.0;
             spotPowerTarget = 0.0;
           } else {
             finishFilm();

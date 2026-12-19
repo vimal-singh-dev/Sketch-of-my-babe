@@ -44,7 +44,7 @@ export default function App() {
   const [letterOpen, setLetterOpen] = useState(false);
   const [webglFailed, setWebglFailed] = useState(false);
   const [hasInteracted, setHasInteracted] = useState(false);
-  const [introPhase, setIntroPhase] = useState<IntroPhase>('opening');
+  const [introPhase, setIntroPhase] = useState<IntroPhase>('waiting');
 
   const [pickedPhrases, setPickedPhrases] = useState<ActivePickedPhrase[]>([]);
   const [activeWhisper, setActiveWhisper] = useState<{
@@ -138,12 +138,22 @@ export default function App() {
     sparkleAudio.playBloomChord();
   }, [showToast]);
 
+  const handleStart = useCallback(() => {
+    setAudioOn(true);
+    sparkleAudio.startMusic(true);
+    if (webglFailed || !sceneRef.current) {
+      setIntroPhase('done');
+      return;
+    }
+    sceneRef.current.startReveal();
+  }, [webglFailed]);
+
   const handleReplay = useCallback(() => {
     setPickedPhrases([]);
     setHotspotToast(null);
+    if (audioOn) sparkleAudio.startMusic(true);
     sceneRef.current?.replayFilm();
-    sparkleAudio.playBloomChord();
-  }, []);
+  }, [audioOn]);
 
   const handleSkipIntro = useCallback(() => {
     sceneRef.current?.skipFilm();
@@ -159,7 +169,6 @@ export default function App() {
     setAudioOn((prev) => {
       const next = !prev;
       sparkleAudio.setEnabled(next);
-      if (next) sparkleAudio.playBloomChord();
       return next;
     });
   }, []);
@@ -212,24 +221,26 @@ export default function App() {
         />
       )}
 
-      {/* Subtle top scrim keeping header crisp */}
-      <div
-        aria-hidden="true"
-        className="pointer-events-none fixed top-0 left-0 right-0 z-10 h-20 bg-gradient-to-b from-[#07050b]/85 via-[#07050b]/35 to-transparent"
-      />
+      {/* Subtle top scrim keeping header crisp (hidden on blank opening page) */}
+      {introPhase !== 'waiting' && (
+        <>
+          <div
+            aria-hidden="true"
+            className="pointer-events-none fixed top-0 left-0 right-0 z-10 h-20 bg-gradient-to-b from-[#07050b]/85 via-[#07050b]/35 to-transparent"
+          />
+          <header className="pointer-events-none fixed top-0 left-0 right-0 z-30 flex items-baseline justify-between px-5 pt-safe">
+            <h1 className="font-display text-[26px] sm:text-[30px] font-medium italic tracking-[0.01em] text-white/95 whitespace-nowrap shrink-0">
+              {LOVE_CONFIG.shortTitle}
+            </h1>
+            <p className="text-[11px] font-medium tracking-[0.05em] text-white/60 whitespace-nowrap shrink-0 tabular-nums">
+              {LOVE_PHRASES.length} languages
+            </p>
+          </header>
+        </>
+      )}
 
-      {/* Minimal unobtrusive header */}
-      <header className="pointer-events-none fixed top-0 left-0 right-0 z-30 flex items-baseline justify-between px-5 pt-safe">
-        <h1 className="font-display text-[26px] sm:text-[30px] font-medium italic tracking-[0.01em] text-white/95 whitespace-nowrap shrink-0">
-          {LOVE_CONFIG.shortTitle}
-        </h1>
-        <p className="text-[11px] font-medium tracking-[0.05em] text-white/60 whitespace-nowrap shrink-0 tabular-nums">
-          {LOVE_PHRASES.length} languages
-        </p>
-      </header>
-
-      {/* Cinematic opening sequence overlay */}
-      <IntroOverlay phase={introPhase} onSkip={handleSkipIntro} />
+      {/* Blank landing page & cinematic opening sequence overlay */}
+      <IntroOverlay phase={introPhase} onStart={handleStart} onSkip={handleSkipIntro} />
 
       {/* Picked-up spring-physics draggable multilingual love messages */}
       <FloatingPhrasesLayer
